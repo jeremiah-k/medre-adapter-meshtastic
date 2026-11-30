@@ -2,6 +2,8 @@
 
 The Meshtastic adapter for MEDRE.
 
+Use the [Meshtastic setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/meshtastic.md) to prepare and test the connection.
+
 ## Install
 
 Use [uv](https://docs.astral.sh/uv/getting-started/installation/) to install
@@ -33,7 +35,6 @@ the setup guide's options:
 adapters:
   meshtastic:
     radio-a:
-      adapter_kind: real
       connection_type: tcp
       host: meshtastic.local
 routes: {}
