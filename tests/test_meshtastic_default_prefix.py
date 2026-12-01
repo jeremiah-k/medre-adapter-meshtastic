@@ -54,10 +54,10 @@ async def render(renderer, body="Testing from Matrix"):
     )
 
 
-async def test_default_uses_five_display_characters_and_matrix_marker(renderer):
+async def test_default_tags_matrix_source_with_origin_code(renderer):
     result = await render(renderer)
-    assert result.payload["text"] == "Bob S[M]: Testing from Matrix"
-    assert result.metadata["relay_prefix_rendered"] == "Bob S[M]: "
+    assert result.payload["text"] == "[MA] Bob S: Testing from Matrix"
+    assert result.metadata["relay_prefix_rendered"] == "[MA] Bob S: "
     assert result.payload["channel_index"] == 3
 
 
@@ -66,7 +66,7 @@ async def test_default_prefix_counts_against_unicode_wire_budget(renderer):
         renderer._configs["target"], max_text_bytes=30
     )
     result = await render(renderer, "🌍" * 30)
-    assert result.payload["text"] == "Bob S[M]: " + "🌍" * 5
+    assert result.payload["text"] == "[MA] Bob S: " + "🌍" * 4
     assert len(result.payload["text"].encode("utf-8")) <= 30
     assert result.truncated
 
@@ -87,12 +87,45 @@ async def test_explicit_prefix_and_disable_override_automatic(
     assert (await render(renderer)).payload["text"] == expected
 
 
-async def test_other_platforms_do_not_get_a_matrix_marker(renderer, monkeypatch):
+@pytest.mark.parametrize("platform,code", [("xmpp", "XM"), ("simplexchat", "SC")])
+async def test_foreign_platforms_carry_their_origin_code(
+    renderer, monkeypatch, platform, code
+):
     monkeypatch.setattr(
         "medre.adapters.meshtastic.renderer.project_source_fields",
         lambda *a, **kw: {
-            "source_platform": "xmpp",
+            "source_platform": platform,
+            "source_sender_short_label": "Alice",
+        },
+    )
+    result = await render(renderer)
+    assert result.payload["text"] == f"[{code}] Alice: Testing from Matrix"
+
+
+@pytest.mark.parametrize("platform", [None, "custom", "meshtastic"])
+async def test_unknown_and_same_transport_use_untagged_short_sender(
+    renderer, monkeypatch, platform
+):
+    monkeypatch.setattr(
+        "medre.adapters.meshtastic.renderer.project_source_fields",
+        lambda *a, **kw: {
+            "source_platform": platform,
+            "source_sender_label": "Alice Waters",
             "source_sender_short_label": "Alice",
         },
     )
     assert (await render(renderer)).payload["text"] == "Alice: Testing from Matrix"
+
+
+async def test_origin_label_joins_the_tagged_sender(renderer):
+    tagged = await renderer.render(
+        message({}, sender="@bobsmith:example.org", text="Testing from Matrix"),
+        RenderingContext(
+            target_adapter="target",
+            target_platform="meshtastic",
+            target_channel="3",
+            delivery_strategy="direct",
+            source_origin_label="East Relay",
+        ),
+    )
+    assert tagged.payload["text"] == "[MA] Bob S/East Relay: Testing from Matrix"

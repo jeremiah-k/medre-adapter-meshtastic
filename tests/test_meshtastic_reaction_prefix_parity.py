@@ -10,8 +10,8 @@ MEDRE matches that: the reaction path applies no space stripping before
 
 The regression this pins: for a sender whose display name contains a
 space (e.g. ``Bob Smith``), the reaction prefix used to strip spaces
-before truncation (``BobS[M]: reacted …``) while ordinary messages kept
-them (``Bob S[M]: hello``).
+before truncation (``BobS: reacted …``) while ordinary messages kept
+them (``Bob S: hello``).
 """
 
 from __future__ import annotations
@@ -39,10 +39,10 @@ SENDER_MXID = "@bob:example.org"
 DISPLAY_NAME = "Bob Smith"
 REACTION_KEY = "👍"
 
-# The automatic matrix prefix: first five code points of the display
-# name, the Matrix marker, and the template's trailing ": " — identical
-# on the message path and the reaction path.
-EXPECTED_PREFIX = "Bob S[M]: "
+# The automatic matrix prefix: the Matrix origin code, the first five
+# code points of the display name, and the template's trailing ": " —
+# identical on the message path and the reaction path.
+EXPECTED_PREFIX = "[MA] Bob S: "
 
 
 @pytest.fixture(autouse=True)
@@ -159,8 +159,10 @@ async def test_reaction_prefix_matches_message_prefix_for_spaced_sender() -> Non
     """Same sender: message and described reaction share one prefix shape."""
     message = await _render(_ordinary_message())
     reaction = await _render(_described_reaction())
-    assert str(message.payload["text"]) == "Bob S[M]: hello"
-    assert str(reaction.payload["text"]) == "Bob S[M]: reacted 👍 to an earlier message"
+    assert str(message.payload["text"]) == "[MA] Bob S: hello"
+    assert (
+        str(reaction.payload["text"]) == "[MA] Bob S: reacted 👍 to an earlier message"
+    )
     assert message.metadata["relay_prefix_rendered"] == EXPECTED_PREFIX
     assert reaction.metadata["relay_prefix_rendered"] == EXPECTED_PREFIX
 
@@ -169,8 +171,10 @@ async def test_reaction_prefix_matches_message_prefix_in_fallback_mode() -> None
     """fallback_text composes the reaction prefix the same way."""
     message = await _render(_ordinary_message(), strategy="fallback_text")
     reaction = await _render(_described_reaction(), strategy="fallback_text")
-    assert str(message.payload["text"]) == "Bob S[M]: hello"
-    assert str(reaction.payload["text"]) == "Bob S[M]: reacted 👍 to an earlier message"
+    assert str(message.payload["text"]) == "[MA] Bob S: hello"
+    assert (
+        str(reaction.payload["text"]) == "[MA] Bob S: reacted 👍 to an earlier message"
+    )
 
 
 @pytest.mark.parametrize(
@@ -178,9 +182,9 @@ async def test_reaction_prefix_matches_message_prefix_in_fallback_mode() -> None
     [
         # Truncation lands inside the name's inner whitespace run; both
         # paths must keep it verbatim (MMRelay truncates by plain slicing).
-        ("Max  Turner", "Max  [M]: "),
+        ("Max  Turner", "[MA] Max  : "),
         # Single-space name truncating exactly at the boundary.
-        ("Ann O'Neill", "Ann O[M]: "),
+        ("Ann O'Neill", "[MA] Ann O: "),
     ],
 )
 async def test_whitespace_at_truncation_boundary_is_kept_on_both_paths(

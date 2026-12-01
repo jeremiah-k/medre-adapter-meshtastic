@@ -1,9 +1,11 @@
 """Truncation suffixes on the unified ``relay_prefix`` template surface.
 
-The automatic Matrix attribution is the shared ``{sender5}[M]: `` template,
-and custom ``relay_prefix`` templates accept ``{nameN}`` first-N-code-point
-truncation for the label variables declared by this transport. Radio
-displays are the constrained-display affordance that motivates truncation.
+The default (unset) prefix composes
+``[{origin_code}] {sender5}/{origin_label}: `` from the projected source
+transport and origin label, and custom ``relay_prefix`` templates accept
+``{nameN}`` first-N-code-point truncation for the label variables
+declared by this transport. Radio displays are the constrained-display
+affordance that motivates truncation.
 """
 
 from datetime import datetime, timezone
@@ -69,9 +71,9 @@ async def render(renderer, relay_prefix=None, body="Testing from Matrix"):
 
 async def test_automatic_matrix_default_is_the_truncation_template(renderer):
     result = await render(renderer)
-    assert result.payload["text"] == "Bob S[M]: Testing from Matrix"
-    assert result.metadata["relay_prefix_rendered"] == "Bob S[M]: "
-    assert result.metadata["relay_prefix_template"] == "{sender5}[M]: "
+    assert result.payload["text"] == "[MA] Bob S: Testing from Matrix"
+    assert result.metadata["relay_prefix_rendered"] == "[MA] Bob S: "
+    assert result.metadata["relay_prefix_template"] == "[MA] {sender5}: "
 
 
 async def test_automatic_matrix_default_with_short_name(renderer, monkeypatch):
@@ -85,14 +87,26 @@ async def test_automatic_matrix_default_with_short_name(renderer, monkeypatch):
         },
     )
     result = await render(renderer)
-    assert result.payload["text"] == "Ana[M]: Testing from Matrix"
+    assert result.payload["text"] == "[MA] Ana: Testing from Matrix"
 
 
-async def test_automatic_non_matrix_default_keeps_short_sender(renderer, monkeypatch):
+async def test_automatic_foreign_default_tags_the_origin_code(renderer, monkeypatch):
     monkeypatch.setattr(
         "medre.adapters.meshtastic.renderer.project_source_fields",
         lambda *a, **kw: {
             "source_platform": "xmpp",
+            "source_sender_short_label": "Alice",
+        },
+    )
+    result = await render(renderer)
+    assert result.payload["text"] == "[XM] Alice: Testing from Matrix"
+
+
+async def test_automatic_unknown_origin_keeps_short_sender(renderer, monkeypatch):
+    monkeypatch.setattr(
+        "medre.adapters.meshtastic.renderer.project_source_fields",
+        lambda *a, **kw: {
+            "source_platform": None,
             "source_sender_short_label": "Alice",
         },
     )
@@ -102,7 +116,7 @@ async def test_automatic_non_matrix_default_keeps_short_sender(renderer, monkeyp
 
 async def test_none_selects_automatic_and_empty_string_disables(renderer):
     automatic = await render(renderer, relay_prefix=None)
-    assert automatic.payload["text"] == "Bob S[M]: Testing from Matrix"
+    assert automatic.payload["text"] == "[MA] Bob S: Testing from Matrix"
     disabled = await render(renderer, relay_prefix="")
     assert disabled.payload["text"] == "Testing from Matrix"
     assert "relay_prefix_rendered" not in disabled.metadata

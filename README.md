@@ -72,11 +72,14 @@ The firmware rule is implemented in
 
 ## Default relay attribution
 
-Matrix messages sent to Meshtastic default to `Alice[M]: message`, using the
-first five display-name characters. The prefix shares the 227-byte UTF-8 budget
-with the body. Other source platforms retain generic short-name attribution.
-Set `relay_prefix: ""` to disable it or supply a custom generic template;
-omitted/null selects the source-aware default.
+Cross-transport messages sent to Meshtastic default to
+`[MA] Alice/MatrixRoom: message` — the origin code of the source transport,
+the first five display-name characters, and the resolved origin label (the
+`/label` segment is omitted when no label resolved). The prefix shares the
+227-byte UTF-8 budget with the body. Same-transport and unknown-origin
+sources retain generic short-name attribution. Set `relay_prefix: ""` to
+disable it or supply a custom generic template; omitted/null selects the
+source-aware default.
 
 Templates use generic variables such as `{sender}` and `{sender_short}`.
 Because radio displays are constrained, the label variables `sender`,
