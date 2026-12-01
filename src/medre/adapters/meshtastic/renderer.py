@@ -28,8 +28,12 @@ Radio displays are constrained, so the label variables ``sender``,
 ``sender_short``, and ``origin_label`` additionally accept the shared
 ``{nameN}`` truncation suffix — ``{sender3}`` renders the first three
 Unicode code points of the sender label (N >= 1).  A numeric-suffixed
-undeclared name is rejected during validation and rendering.  The automatic Matrix default is the
-``{sender5}[M]: `` template.
+undeclared name is rejected during validation and rendering.  The
+default (unset) prefix composes
+``[{origin_code}] {sender5}/{origin_label}: `` from the projected source
+transport and origin label, omitting the ``/{origin_label}`` segment
+when no label resolved; the same transport and unknown origins render
+``{sender_short}: ``.
 
 This renderer is owned by the Meshtastic adapter package and is registered
 with the rendering pipeline.
@@ -105,9 +109,21 @@ if TYPE_CHECKING:
 # transport; identifier-like variables (``sender_id``, ``platform``,
 # ``channel``, ``route_id``) are deliberately excluded.
 
-# Automatic Matrix attribution expressed as a template: the first five
-# Unicode code points of the display name followed by the Matrix marker.
-_AUTOMATIC_MATRIX_TEMPLATE = "{sender5}[M]: "
+# Origin codes by source platform. The tag names the ORIGIN transport of
+# a relayed message: ``[MA]`` marks a Matrix source even on a Meshtastic
+# target.
+_ORIGIN_CODES: dict[str, str] = {
+    "matrix": "MA",
+    "bitchat": "BC",
+    "telegram": "TG",
+    "discord": "DS",
+    "meshcore": "MC",
+    "meshtastic": "MT",
+    "lxmf": "LX",
+    "xmpp": "XM",
+    "simplexchat": "SC",
+    "chatmail": "CM",
+}
 
 
 class MeshtasticRenderer:
@@ -238,8 +254,9 @@ class MeshtasticRenderer:
         event:
             The canonical event whose source metadata is used for formatting.
         relay_prefix:
-            The prefix template string.  ``None`` selects the automatic
-            attribution template; an empty string disables the prefix.
+            The prefix template string.  ``None`` selects the composed
+            origin-code attribution template; an empty string disables
+            the prefix.
         source_origin_label:
             Route label, including an explicitly empty override. Shared
             resolution then considers the supplied snapshot and source config.
@@ -298,18 +315,26 @@ class MeshtasticRenderer:
                     or event.source_transport_id
                     or event.source_adapter
                 )
-            if attr.source_platform == "matrix":
-                # The automatic default is the shared truncation template:
-                # five Unicode code points of the display name; the final
-                # UTF-8 wire budget is enforced after composition.
-                attr = replace(attr, source_sender_label=sender)
-                relay_prefix = _AUTOMATIC_MATRIX_TEMPLATE
-            else:
+            platform = attr.source_platform
+            code = _ORIGIN_CODES.get(platform) if platform is not None else None
+            if code is None or platform == self._PLATFORM:
+                # Same-transport and unknown origins stay untagged; the
+                # short sender keeps the constrained display compact.
                 attr = replace(
                     attr,
                     source_sender_short_label=attr.source_sender_short_label or sender,
                 )
                 relay_prefix = "{sender_short}: "
+            else:
+                # Foreign sources carry the origin code and the shared
+                # five-code-point sender; the final UTF-8 wire budget is
+                # enforced after composition.
+                attr = replace(attr, source_sender_label=sender)
+                relay_prefix = (
+                    f"[{code}] {{sender5}}/{{origin_label}}: "
+                    if attr.source_origin_label
+                    else f"[{code}] {{sender5}}: "
+                )
         result = format_checked_relay_prefix(
             relay_prefix, attr, truncatable=TRUNCATABLE_RELAY_LABELS
         )

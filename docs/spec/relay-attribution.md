@@ -1,11 +1,15 @@
 # Meshtastic relay attribution
 
-An omitted or null `relay_prefix` selects automatic attribution. Matrix
-sources use the automatic template `{sender5}[M]: ` — the first five
-Unicode code points of the full display name followed by `"[M]: "`.
-Missing display names fall back to the source sender identity. Other
-platforms use the generic short sender followed by `": "` and MUST NOT
-receive a Matrix marker.
+An omitted or null `relay_prefix` selects composed attribution. Foreign
+sources use `[origin_code] sender5/origin_label: ` — the origin code of
+the source transport (`MA` Matrix, `BC` Bitchat, `TG` Telegram,
+`DS` Discord, `MC` MeshCore, `MT` Meshtastic, `LX` LXMF, `XM` XMPP,
+`SC` SimpleX, `CM` Chatmail), the first five Unicode code points of the
+full display name, and the resolved origin label after a slash. Missing
+display names fall back to the source sender identity; a missing origin
+label omits the `/origin_label` segment (`[MA] Alice5: `). The same
+transport and sources with no projected platform use the generic short
+sender followed by `": "` and MUST NOT receive an origin-code tag.
 
 Messages and descriptive reactions MUST resolve the same sender label for
 the same template. Reaction rendering MUST NOT remove spaces from that label.
