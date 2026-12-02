@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
 from medre.core.events import CanonicalEvent, EventMetadata, NativeMetadata
 from medre.core.rendering.renderer import RenderingContext
 from medre_meshtastic_tests.helpers.native_metadata import meshtastic_native_data
@@ -423,10 +424,8 @@ def _make_render_ctx(target_adapter: str = "mesh-1") -> RenderingContext:
     )
 
 
-async def test_truncation_with_enriched_prefix_stays_within_budget() -> None:
-    """A long enriched longname used in the prefix does not break the
-    UTF-8 byte-safe truncation budget.  The rendered text stays at or
-    below max_text_bytes."""
+async def test_enriched_prefix_that_erases_body_refuses_delivery() -> None:
+    """A long enriched sender prefix cannot consume the entire packet."""
     renderer = _make_renderer(max_text_bytes=40)
     event = _make_event_with_native(
         {
@@ -435,10 +434,8 @@ async def test_truncation_with_enriched_prefix_stays_within_budget() -> None:
             "shortname": "B" * 50,
         }
     )
-    result = await renderer.render(event, _make_render_ctx())
-    rendered_text = str(result.payload["text"])
-    assert len(rendered_text.encode("utf-8")) <= 40
-    assert result.truncated is True
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await renderer.render(event, _make_render_ctx())
 
 
 async def test_truncation_multibyte_no_codepoint_split() -> None:

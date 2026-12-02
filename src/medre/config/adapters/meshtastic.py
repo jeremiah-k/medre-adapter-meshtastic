@@ -118,8 +118,8 @@ class MeshtasticConfig:
         relation-structured send.  Operators tuning for
         relation-heavy workloads should consider lowering this to
         ~219-225.  The field is per-adapter so different radios can
-        use different budgets.  ``0`` means the final text renders
-        as an empty string.  Env override:
+        use different budgets. A zero budget refuses a nonempty body.
+        Env override:
         ``MEDRE_ADAPTER__<TOKEN>__MAX_TEXT_BYTES``.
     queue_send_max_attempts:
         Maximum number of send attempts per queued item (first attempt
@@ -400,10 +400,10 @@ class MeshtasticConfig:
             raise MeshtasticConfigError("sync_timeout_ms must be a positive integer")
         # --- relay_prefix ---
         if isinstance(self.relay_prefix, bool):
-            raise MeshtasticConfigError("relay_prefix must be a str, got bool")
+            raise MeshtasticConfigError("relay_prefix must be a str or None, got bool")
         if self.relay_prefix is not None and not isinstance(self.relay_prefix, str):
             raise MeshtasticConfigError(
-                f"relay_prefix must be a str, "
+                f"relay_prefix must be a str or None, "
                 f"got {type(self.relay_prefix).__name__}"
             )
         try:

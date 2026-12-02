@@ -69,3 +69,7 @@ relation-delivery policy; it is not an implicit renderer retry.
 Only a reaction-only event (`message.reacted` with one reaction relation) may
 use key-only native tapback rendering. Authored messages with reaction context
 retain their body and describe the reaction inline, without a tapback flag.
+
+An empty prepared body stays empty. A nonempty single-packet body MUST retain
+at least one complete code point after applying the UTF-8 budget. Refuse the
+delivery if the prefix leaves insufficient room.

@@ -2,12 +2,16 @@
 
 from dataclasses import replace
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from medre.core.events import CanonicalEvent, EventMetadata, NativeMetadata
 from medre.core.rendering.renderer import RenderingContext
 
-from medre.adapters.meshtastic.renderer import MeshtasticRenderer
+from medre.adapters.meshtastic.renderer import (
+    MeshtasticRenderer,
+    build_meshtastic_renderer,
+)
 from medre.config.adapters.meshtastic import MeshtasticConfig
 
 
@@ -129,3 +133,43 @@ async def test_origin_label_joins_the_tagged_sender(renderer):
         ),
     )
     assert tagged.payload["text"] == "[MA] Bob S/East Relay: Testing from Matrix"
+
+
+async def test_empty_message_cannot_become_attribution_only(renderer):
+    result = await render(renderer, "")
+    assert result.payload["text"] == ""
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+async def test_utf8_budget_cannot_leave_only_attribution(renderer):
+    renderer._configs["target"] = replace(
+        renderer._configs["target"], max_text_bytes=len("[MA] Bob S: ") + 1
+    )
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, "🌍")
+
+
+async def test_unusable_sender_leaves_no_prefix_metadata(renderer, monkeypatch):
+    from medre.core.rendering.attribution import RelayAttribution
+
+    monkeypatch.setattr(
+        "medre.adapters.meshtastic.renderer.resolve_relay_attribution",
+        lambda *args, **kwargs: RelayAttribution(
+            source_platform="matrix",
+            source_sender_label="\x07",
+        ),
+    )
+    result = await render(renderer)
+    assert result.payload["text"] == "Testing from Matrix"
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+def test_runtime_renderer_uses_config_default_for_missing_instance_config():
+    runtime = SimpleNamespace(enabled=True, adapter_id="target", config=None)
+    renderer = build_meshtastic_renderer(
+        runtime_configs={"target": runtime},
+        all_runtime_configs={},
+        source_attribution={},
+    )
+    assert renderer is not None
+    assert renderer._configs["target"].relay_prefix is None

@@ -140,8 +140,8 @@ async def test_renderer_preserves_full_unicode_body_and_prefix_per_packet():
     )
     default = await rendered(body=body, parts=1)
     assert default.truncated and default.radio_plan is None
-    zero = await rendered(body=body, budget=0)
-    assert zero.payload["text"] == "" and zero.radio_plan is None
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await rendered(body=body, budget=0)
     with pytest.raises(ValueError, match="part limit"):
         await rendered(body=body, parts=2)
 
