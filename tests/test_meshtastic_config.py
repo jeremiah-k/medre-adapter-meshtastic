@@ -647,7 +647,7 @@ class TestMeshtasticConfigInvalid:
             adapter_id="mesh-1", relay_prefix=True  # type: ignore[arg-type]
         )
         with pytest.raises(
-            MeshtasticConfigError, match="relay_prefix must be a str, got bool"
+            MeshtasticConfigError, match="relay_prefix must be a str or None, got bool"
         ):
             config.validate()
 
@@ -656,7 +656,7 @@ class TestMeshtasticConfigInvalid:
             adapter_id="mesh-1", relay_prefix=False  # type: ignore[arg-type]
         )
         with pytest.raises(
-            MeshtasticConfigError, match="relay_prefix must be a str, got bool"
+            MeshtasticConfigError, match="relay_prefix must be a str or None, got bool"
         ):
             config.validate()
 
@@ -665,7 +665,7 @@ class TestMeshtasticConfigInvalid:
             adapter_id="mesh-1", relay_prefix=5  # type: ignore[arg-type]
         )
         with pytest.raises(
-            MeshtasticConfigError, match="relay_prefix must be a str, got int"
+            MeshtasticConfigError, match="relay_prefix must be a str or None, got int"
         ):
             config.validate()
 
@@ -674,7 +674,7 @@ class TestMeshtasticConfigInvalid:
             adapter_id="mesh-1", relay_prefix=1.5  # type: ignore[arg-type]
         )
         with pytest.raises(
-            MeshtasticConfigError, match="relay_prefix must be a str, got float"
+            MeshtasticConfigError, match="relay_prefix must be a str or None, got float"
         ):
             config.validate()
 

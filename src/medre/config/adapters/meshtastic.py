@@ -400,10 +400,10 @@ class MeshtasticConfig:
             raise MeshtasticConfigError("sync_timeout_ms must be a positive integer")
         # --- relay_prefix ---
         if isinstance(self.relay_prefix, bool):
-            raise MeshtasticConfigError("relay_prefix must be a str, got bool")
+            raise MeshtasticConfigError("relay_prefix must be a str or None, got bool")
         if self.relay_prefix is not None and not isinstance(self.relay_prefix, str):
             raise MeshtasticConfigError(
-                f"relay_prefix must be a str, "
+                f"relay_prefix must be a str or None, "
                 f"got {type(self.relay_prefix).__name__}"
             )
         try:
