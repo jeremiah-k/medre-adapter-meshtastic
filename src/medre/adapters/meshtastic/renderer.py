@@ -73,7 +73,6 @@ Native Meshtastic-originated reactions continue to use ``emoji=1`` +
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Mapping
 
 from medre.adapters.metadata import project_source_fields
@@ -84,6 +83,7 @@ from medre.core.rendering.attribution import (
     PrefixFormatterResult,
     RelayAttribution,
     format_checked_relay_prefix,
+    format_default_relay_prefix,
     resolve_relay_attribution,
 )
 from medre.core.rendering.radio_text import plan_radio_text
@@ -108,22 +108,6 @@ if TYPE_CHECKING:
 # constrained-display affordance that motivates truncation on this
 # transport; identifier-like variables (``sender_id``, ``platform``,
 # ``channel``, ``route_id``) are deliberately excluded.
-
-# Origin codes by source platform. The tag names the ORIGIN transport of
-# a relayed message: ``[MA]`` marks a Matrix source even on a Meshtastic
-# target.
-_ORIGIN_CODES: dict[str, str] = {
-    "matrix": "MA",
-    "bitchat": "BC",
-    "telegram": "TG",
-    "discord": "DS",
-    "meshcore": "MC",
-    "meshtastic": "MT",
-    "lxmf": "LX",
-    "xmpp": "XM",
-    "simplexchat": "SC",
-    "chatmail": "CM",
-}
 
 
 class MeshtasticRenderer:
@@ -302,42 +286,13 @@ class MeshtasticRenderer:
         )
 
         if relay_prefix is None:
-            sender = (
-                attr.source_sender_label
-                or attr.source_sender_short_label
-                or attr.source_sender_id
-                or event.source_transport_id
-                or event.source_adapter
+            result = format_default_relay_prefix(
+                attr, target_platform=self._PLATFORM, compact_sender=True
             )
-            if not sender.isprintable():
-                sender = (
-                    attr.source_sender_id
-                    or event.source_transport_id
-                    or event.source_adapter
-                )
-            platform = attr.source_platform
-            code = _ORIGIN_CODES.get(platform) if platform is not None else None
-            if code is None or platform == self._PLATFORM:
-                # Same-transport and unknown origins stay untagged; the
-                # short sender keeps the constrained display compact.
-                attr = replace(
-                    attr,
-                    source_sender_short_label=attr.source_sender_short_label or sender,
-                )
-                relay_prefix = "{sender_short}: "
-            else:
-                # Foreign sources carry the origin code and the shared
-                # five-code-point sender; the final UTF-8 wire budget is
-                # enforced after composition.
-                attr = replace(attr, source_sender_label=sender)
-                relay_prefix = (
-                    f"[{code}] {{sender5}}/{{origin_label}}: "
-                    if attr.source_origin_label
-                    else f"[{code}] {{sender5}}: "
-                )
-        result = format_checked_relay_prefix(
-            relay_prefix, attr, truncatable=TRUNCATABLE_RELAY_LABELS
-        )
+        else:
+            result = format_checked_relay_prefix(
+                relay_prefix, attr, truncatable=TRUNCATABLE_RELAY_LABELS
+            )
         if result.formatting_error:
             raise ValueError(f"Invalid relay_prefix: {result.formatting_error}")
         return result
