@@ -3,7 +3,8 @@
 `max_text_parts` MUST be an integer from 1 through 128, rejecting bool. Its default
 1 retains single-packet clipping; values above 1 opt long ordinary messages into
 core's exact immutable radio planner. This field MUST follow all existing
-positional configuration fields. Short messages, zero-byte clipping and native
+positional configuration fields. A zero-byte budget refuses a nonempty
+body. Short messages and native
 or descriptive reactions MUST retain their single-packet behavior.
 
 The renderer MUST preserve the complete authored body, whitespace and Unicode.

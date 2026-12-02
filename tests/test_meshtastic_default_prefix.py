@@ -129,3 +129,32 @@ async def test_origin_label_joins_the_tagged_sender(renderer):
         ),
     )
     assert tagged.payload["text"] == "[MA] Bob S/East Relay: Testing from Matrix"
+
+
+async def test_empty_message_cannot_become_attribution_only(renderer):
+    result = await render(renderer, "")
+    assert result.payload["text"] == ""
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+async def test_utf8_budget_cannot_leave_only_attribution(renderer):
+    renderer._configs["target"] = replace(
+        renderer._configs["target"], max_text_bytes=len("[MA] Bob S: ") + 1
+    )
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, "🌍")
+
+
+async def test_unusable_sender_leaves_no_prefix_metadata(renderer, monkeypatch):
+    from medre.core.rendering.attribution import RelayAttribution
+
+    monkeypatch.setattr(
+        "medre.adapters.meshtastic.renderer.resolve_relay_attribution",
+        lambda *args, **kwargs: RelayAttribution(
+            source_platform="matrix",
+            source_sender_label="\x07",
+        ),
+    )
+    result = await render(renderer)
+    assert result.payload["text"] == "Testing from Matrix"
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)

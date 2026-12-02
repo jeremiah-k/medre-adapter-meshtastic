@@ -450,12 +450,13 @@ class MeshtasticRenderer:
         else:
             content["text"] = extract_event_text(event)
 
-        prefix_result = self._format_prefix_for(
-            event,
-            prefix,
-            source_origin_label=ctx.source_origin_label,
-            source_attribution=ctx.source_attribution,
-        )
+        if content["text"]:
+            prefix_result = self._format_prefix_for(
+                event,
+                prefix,
+                source_origin_label=ctx.source_origin_label,
+                source_attribution=ctx.source_attribution,
+            )
         if not is_structured_reaction and prefix_result.rendered_prefix:
             wire_prefix = prefix_result.rendered_prefix
             if is_descriptive_reaction and not wire_prefix[-1].isspace():
@@ -489,6 +490,10 @@ class MeshtasticRenderer:
             truncated_text, was_truncated, original_bytes, rendered_bytes = (
                 truncate_text_bytes(final_text, max_text_bytes)
             )
+            if final_text and len(truncated_text) <= len(wire_prefix):
+                raise ValueError(
+                    "Meshtastic byte budget leaves no room for the message body"
+                )
         content["text"] = truncated_text
 
         metadata: dict[str, object] = {
@@ -508,7 +513,7 @@ class MeshtasticRenderer:
             )
             metadata["rendered_length"] = metadata["rendered_text_chars"]
         formatted_prefix = prefix_result.rendered_prefix
-        if prefix != "":
+        if prefix_result.template_used:
             # Normalized keys (consistent across all renderers)
             metadata["relay_prefix_template"] = prefix_result.template_used
             metadata["relay_prefix_rendered"] = formatted_prefix

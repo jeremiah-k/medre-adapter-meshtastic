@@ -118,8 +118,8 @@ class MeshtasticConfig:
         relation-structured send.  Operators tuning for
         relation-heavy workloads should consider lowering this to
         ~219-225.  The field is per-adapter so different radios can
-        use different budgets.  ``0`` means the final text renders
-        as an empty string.  Env override:
+        use different budgets. A zero budget refuses a nonempty body.
+        Env override:
         ``MEDRE_ADAPTER__<TOKEN>__MAX_TEXT_BYTES``.
     queue_send_max_attempts:
         Maximum number of send attempts per queued item (first attempt
