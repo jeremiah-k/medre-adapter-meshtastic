@@ -569,7 +569,7 @@ def build_meshtastic_renderer(
         adapter_id = rtc.adapter_id
         config = rtc.config
         if config is None:
-            config = MeshtasticConfig(adapter_id=adapter_id, relay_prefix="")
+            config = MeshtasticConfig(adapter_id=adapter_id)
         configs[adapter_id] = config
     if not configs:
         return None

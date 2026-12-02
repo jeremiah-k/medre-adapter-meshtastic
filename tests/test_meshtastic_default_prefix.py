@@ -2,12 +2,16 @@
 
 from dataclasses import replace
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from medre.core.events import CanonicalEvent, EventMetadata, NativeMetadata
 from medre.core.rendering.renderer import RenderingContext
 
-from medre.adapters.meshtastic.renderer import MeshtasticRenderer
+from medre.adapters.meshtastic.renderer import (
+    MeshtasticRenderer,
+    build_meshtastic_renderer,
+)
 from medre.config.adapters.meshtastic import MeshtasticConfig
 
 
@@ -158,3 +162,14 @@ async def test_unusable_sender_leaves_no_prefix_metadata(renderer, monkeypatch):
     result = await render(renderer)
     assert result.payload["text"] == "Testing from Matrix"
     assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+def test_runtime_renderer_uses_config_default_for_missing_instance_config():
+    runtime = SimpleNamespace(enabled=True, adapter_id="target", config=None)
+    renderer = build_meshtastic_renderer(
+        runtime_configs={"target": runtime},
+        all_runtime_configs={},
+        source_attribution={},
+    )
+    assert renderer is not None
+    assert renderer._configs["target"].relay_prefix is None
