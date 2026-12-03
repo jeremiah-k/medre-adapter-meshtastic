@@ -5,14 +5,21 @@
 The session MUST run native interface construction outside the asyncio event
 loop. The positive integer sync_timeout_ms setting (default 30000) bounds the
 initial asynchronous wait in milliseconds and supplies the SDK connection and
-configuration phase timeouts. TCP socket connection uses the smaller of that
-budget and ten seconds.
+configuration phase timeouts. TCP socket connection and WebSocket open
+handshakes use the smaller of that budget and ten seconds.
 
 An unavailable transport or an expired initial wait MUST leave the adapter
 started and degraded, with recovery supervision active. Other adapters can then
 start, and routes involving this instance remain eligible. Invalid configuration,
-missing native dependencies, and initial callback setup errors remain startup
-failures.
+missing native dependencies (including an absent optional WebSocket transport
+module), and initial callback setup errors remain startup failures.
+
+Active admin-channel liveness probing applies only to `connection_type: tcp`,
+where socket keepalive cannot reliably detect half-open peers on operational
+timescales. WebSocket sessions rely on the transport's own ping/pong keepalive
+and close-code failure signaling (such as close code 4001 when another client
+replaces the session), which publish `meshtastic.connection.lost` and drive the
+session reconnect loop directly.
 
 ## Recovery ownership
 

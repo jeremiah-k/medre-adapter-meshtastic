@@ -11,7 +11,7 @@ on :meth:`start` when using non-fake connection types.
 
 Connection modes
 ----------------
-The adapter supports four connection types configured via
+The adapter supports five connection types configured via
 :class:`~medre.config.adapters.meshtastic.MeshtasticConfig`:
 
 ``"fake"``
@@ -29,9 +29,18 @@ The adapter supports four connection types configured via
 ``"ble"``
     Connects via BLE using ``meshtastic.ble_interface.BLEInterface(address)``.
 
-All non-fake modes require the ``mtjk`` package.  Client creation is
-delegated to the :class:`~medre.adapters.meshtastic.session.MeshtasticSession`,
-which can be overridden in tests or monkeypatched with fake modules.
+``"websocket"``
+    Connects via WebSocket using
+    ``meshtastic.websocket_interface.WebSocketInterface(url)``, imported lazily.
+    For ``wss://`` endpoints, an optional ``websocket_ca`` PEM CA bundle builds
+    a ``tlsContext`` with ``ssl.create_default_context(cafile=...)``, replacing
+    the system trust store rather than augmenting it.
+
+All non-fake modes require the ``mtjk`` package (and ``"websocket"`` requires
+an ``mtjk`` release carrying ``WebSocketInterface`` with the ``[websocket]``
+extra).  Client creation is delegated to the
+:class:`~medre.adapters.meshtastic.session.MeshtasticSession`, which can be
+overridden in tests or monkeypatched with fake modules.
 
 Lifecycle
 ---------

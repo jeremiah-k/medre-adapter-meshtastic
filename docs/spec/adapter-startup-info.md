@@ -32,7 +32,8 @@ without the node DB surface, offers no name fact.
 The second row carries the configured endpoint: the connection type
 and its endpoint detail — TCP host and port combine into one fact
 rendered as `host:port` (bracketed IPv6 when a port is present; host
-alone when no port is configured),
+alone when no port is configured), WebSocket URL renders as an
+`endpoint` fact (omitting `websocket_ca`),
 serial device, or BLE address — followed by the held device release
 facts: the radio's firmware release (label `firmware`) and board
 model (label `board`). The third row carries the radio's LoRa link
