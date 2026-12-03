@@ -1423,7 +1423,11 @@ class MeshtasticSession:
                 try:
                     return WebSocketInterface(**ws_kwargs)
                 except Exception as exc:
-                    if "websocket extra" in str(exc).lower():
+                    # mtjk reports a missing websocket extra at construction
+                    # time, either as an ImportError from its lazy websockets
+                    # import or as an error message naming the extra.
+                    message = str(exc).lower()
+                    if isinstance(exc, ImportError) or "websocket extra" in message:
                         raise ImportError(_WEBSOCKET_EXTRA_IMPORT_ERROR) from exc
                     raise
             else:

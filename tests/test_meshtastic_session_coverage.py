@@ -496,6 +496,76 @@ class TestCreateClientWebsocket:
         assert session._startup_connect_task is None
         await session.stop()
 
+    def test_websocket_missing_extra_dual_base_error_raises_actionable_import_error(
+        self, monkeypatch
+    ) -> None:
+        """mtjk's dual-base missing-extra error converts to the actionable ImportError."""
+
+        class FakeStreamInterfaceError(Exception):
+            """Stands in for StreamInterface.StreamInterfaceError."""
+
+        class FakeMissingExtraError(ImportError, FakeStreamInterfaceError):
+            """Stands in for the dual-base missing-extra construction error."""
+
+        def fake_ws(**_kwargs: Any) -> Any:
+            raise FakeMissingExtraError(
+                "WebSocket support requires the mtjk[websocket] extra "
+                "(pip install 'mtjk[websocket]')"
+            )
+
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+        )
+        session = _make_session(config)
+
+        with pytest.raises(ImportError, match=r"\[websocket\]") as exc_info:
+            session._create_client()
+        assert type(exc_info.value) is ImportError
+        assert "medre-adapter-meshtastic[websocket]" in str(exc_info.value)
+
+    async def test_websocket_missing_extra_dual_base_error_does_not_retry_as_offline(
+        self, monkeypatch
+    ) -> None:
+        """mtjk's dual-base missing-extra error fails start() without reconnect retries."""
+
+        class FakeStreamInterfaceError(Exception):
+            """Stands in for StreamInterface.StreamInterfaceError."""
+
+        class FakeMissingExtraError(ImportError, FakeStreamInterfaceError):
+            """Stands in for the dual-base missing-extra construction error."""
+
+        def fake_ws(**_kwargs: Any) -> Any:
+            raise FakeMissingExtraError(
+                "WebSocket support requires the mtjk[websocket] extra "
+                "(pip install 'mtjk[websocket]')"
+            )
+
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+        )
+        session = _make_session(config)
+
+        with pytest.raises(ImportError, match=r"\[websocket\]") as exc_info:
+            await session.start()
+        assert type(exc_info.value) is ImportError
+        assert not session.reconnecting
+        assert session._startup_connect_task is None
+        await session.stop()
+
     def test_websocket_does_not_enable_tcp_liveness_probe(self) -> None:
         """Active TCP admin liveness probing stays disabled for WebSocket sessions."""
         config = MeshtasticConfig(
