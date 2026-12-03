@@ -16,11 +16,13 @@ import inspect
 import logging
 import math
 import random
+import ssl
 import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from medre.adapters.meshtastic.compat import HAS_MESHTASTIC
 from medre.adapters.meshtastic.errors import (
@@ -42,6 +44,12 @@ _LIVENESS_INITIAL_DELAY_SECONDS: float = 5.0
 
 # Maximum transient retry attempts for outbound send.
 _MAX_SEND_RETRIES: int = 3
+
+# Actionable startup error when the optional WebSocket transport or extra is absent.
+_WEBSOCKET_EXTRA_IMPORT_ERROR: str = (
+    "WebSocket transport requires the [websocket] extra "
+    "(mtjk[websocket]): install 'medre-adapter-meshtastic[websocket]'"
+)
 
 
 # Preset coding-rate denominators from firmware MeshRadio.h's
@@ -1383,6 +1391,41 @@ class MeshtasticSession:
                     address=self._config.ble_address,
                     timeout=self._config.sync_timeout_ms / 1000,
                 )
+            elif conn == "websocket":
+                if not self._config.websocket_url:
+                    raise RuntimeError(
+                        "config.websocket_url must be set for WebSocket connection"
+                    )
+
+                try:
+                    from meshtastic.websocket_interface import (
+                        WebSocketInterface,  # no py.typed / pyi stubs
+                    )
+                except ImportError as exc:
+                    raise ImportError(_WEBSOCKET_EXTRA_IMPORT_ERROR) from exc
+
+                timeout_seconds = self._config.sync_timeout_ms / 1000
+                ws_kwargs: dict[str, Any] = {
+                    **cancellation_kwargs(WebSocketInterface),
+                    "url": self._config.websocket_url,
+                    "timeout": timeout_seconds,
+                    "connectTimeout": min(10.0, timeout_seconds),
+                }
+                if (
+                    self._config.websocket_ca
+                    and urlsplit(self._config.websocket_url).scheme == "wss"
+                ):
+                    # ssl.create_default_context(cafile=...) replaces the
+                    # system trust store rather than augmenting it.
+                    ws_kwargs["tlsContext"] = ssl.create_default_context(
+                        cafile=self._config.websocket_ca
+                    )
+                try:
+                    return WebSocketInterface(**ws_kwargs)
+                except Exception as exc:
+                    if "websocket extra" in str(exc).lower():
+                        raise ImportError(_WEBSOCKET_EXTRA_IMPORT_ERROR) from exc
+                    raise
             else:
                 raise MeshtasticConnectionError(
                     f"Unsupported connection_type: {conn!r}"

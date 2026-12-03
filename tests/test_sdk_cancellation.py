@@ -11,7 +11,7 @@ from medre.adapters.meshtastic.session import MeshtasticSession
 from medre.config.adapters.meshtastic import MeshtasticConfig
 
 
-@pytest.mark.parametrize("mode", ["tcp", "serial", "ble"])
+@pytest.mark.parametrize("mode", ["tcp", "serial", "ble", "websocket"])
 async def test_cancellation_reaches_the_sdk_constructor(monkeypatch, mode):
     """Cancelling construction wakes the SDK for every supported transport."""
     entered, retired = threading.Event(), threading.Event()
@@ -31,9 +31,12 @@ async def test_cancellation_reaches_the_sdk_constructor(monkeypatch, mode):
     module = ModuleType(f"meshtastic.{mode}_interface")
     setattr(
         module,
-        {"tcp": "TCPInterface", "serial": "SerialInterface", "ble": "BLEInterface"}[
-            mode
-        ],
+        {
+            "tcp": "TCPInterface",
+            "serial": "SerialInterface",
+            "ble": "BLEInterface",
+            "websocket": "WebSocketInterface",
+        }[mode],
         factory,
     )
     monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -44,6 +47,7 @@ async def test_cancellation_reaches_the_sdk_constructor(monkeypatch, mode):
             host="localhost",
             serial_port="/dev/test",
             ble_address="AA:BB:CC:DD:EE:FF",
+            websocket_url="ws://localhost",
         ),
         adapter_id="radio",
         platform="meshtastic",
