@@ -191,6 +191,18 @@ def test_startup_info_reports_device_release_from_sdk_metadata() -> None:
             id="ble",
         ),
         pytest.param(
+            {
+                "connection_type": "websocket",
+                "websocket_url": "wss://mesh.example.org/api/v1/ws",
+                "websocket_ca": "/etc/ssl/radio-ca.pem",
+            },
+            [
+                ("connection_type", "websocket", "link"),
+                ("endpoint", "wss://mesh.example.org/api/v1/ws", "endpoint"),
+            ],
+            id="websocket",
+        ),
+        pytest.param(
             {},
             [("connection_type", "fake", "link")],
             id="fake",
@@ -419,6 +431,23 @@ async def test_tcp_endpoint_renders_with_labels() -> None:
     assert info is not None
     assert render_startup_info_block("meshtastic.mesh-1  ready", info) == (
         "meshtastic.mesh-1  ready\n  link tcp · endpoint mesh.example.org:4403"
+    )
+
+
+async def test_websocket_endpoint_renders_with_labels() -> None:
+    config = make_meshtastic_config(
+        connection_type="websocket",
+        websocket_url="wss://mesh.example.org/api/v1/ws",
+        websocket_ca="/etc/ssl/radio-ca.pem",
+    )
+    adapter = MeshtasticAdapter(config)
+    info = await collect_startup_info(
+        "mesh-1", "meshtastic", adapter, emitted_at=_EMITTED_AT
+    )
+    assert info is not None
+    assert render_startup_info_block("meshtastic.mesh-1  ready", info) == (
+        "meshtastic.mesh-1  ready\n"
+        "  link websocket · endpoint wss://mesh.example.org/api/v1/ws"
     )
 
 
