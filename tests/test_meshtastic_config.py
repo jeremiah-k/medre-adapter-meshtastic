@@ -4,6 +4,8 @@ chaining, and edge cases.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from medre.config.adapters.meshtastic import MeshtasticConfig
@@ -71,23 +73,31 @@ class TestMeshtasticConfigValid:
         )
         assert config.validate() is config
 
-    def test_websocket_wss_with_ca_bundle(self) -> None:
+    def test_websocket_wss_with_ca_bundle(self, tmp_path) -> None:
+        ca_path = tmp_path / "radio-ca.pem"
+        ca_path.write_text(
+            "-----BEGIN CERTIFICATE-----\nZm9v\n" "-----END CERTIFICATE-----\n"
+        )
         config = MeshtasticConfig(
             adapter_id="mesh-1",
             connection_type="websocket",
             websocket_url="wss://radio.local/api/v1/ws",
-            websocket_ca="/etc/ssl/radio-ca.pem",
+            websocket_ca=str(ca_path),
         )
         assert config.validate() is config
         assert config.websocket_url == "wss://radio.local/api/v1/ws"
-        assert config.websocket_ca == "/etc/ssl/radio-ca.pem"
+        assert config.websocket_ca == str(ca_path)
 
-    def test_fake_mode_retains_valid_wss_and_ca_fields(self) -> None:
+    def test_fake_mode_retains_valid_wss_and_ca_fields(self, tmp_path) -> None:
+        ca_path = tmp_path / "radio-ca.pem"
+        ca_path.write_text(
+            "-----BEGIN CERTIFICATE-----\nZm9v\n" "-----END CERTIFICATE-----\n"
+        )
         config = MeshtasticConfig(
             adapter_id="mesh-1",
             connection_type="fake",
             websocket_url="wss://radio.local",
-            websocket_ca="/etc/ssl/radio-ca.pem",
+            websocket_ca=str(ca_path),
         )
         assert config.validate() is config
 
@@ -316,6 +326,38 @@ class TestMeshtasticConfigInvalid:
         )
         with pytest.raises(
             MeshtasticConfigError, match="websocket_ca must be a str or None, got bool"
+        ):
+            config.validate()
+
+    def test_websocket_ca_missing_file_raises(self, tmp_path) -> None:
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+            websocket_ca=str(tmp_path / "absent-ca.pem"),
+        )
+        with pytest.raises(
+            MeshtasticConfigError,
+            match="websocket_ca does not name an existing file",
+        ):
+            config.validate()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permission bits")
+    def test_websocket_ca_unreadable_file_raises(self, tmp_path) -> None:
+        ca_path = tmp_path / "radio-ca.pem"
+        ca_path.write_text(
+            "-----BEGIN CERTIFICATE-----\nZm9v\n" "-----END CERTIFICATE-----\n"
+        )
+        ca_path.chmod(0o000)
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+            websocket_ca=str(ca_path),
+        )
+        with pytest.raises(
+            MeshtasticConfigError,
+            match="websocket_ca names a file that is not readable",
         ):
             config.validate()
 

@@ -9,6 +9,7 @@ passing it to :class:`MeshtasticAdapter`.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Literal, Self
 from urllib.parse import urlsplit
@@ -20,7 +21,22 @@ from medre.core.rendering.attribution import (
 
 from medre.config.adapters.meshtastic_errors import MeshtasticConfigError
 
-__all__ = ["MeshtasticConfig"]
+__all__ = ["MeshtasticConfig", "websocket_ca_path_problem"]
+
+
+def websocket_ca_path_problem(ca_path: str) -> str | None:
+    """Describe why *ca_path* cannot serve as a CA bundle, or return ``None``.
+
+    Shared by :meth:`MeshtasticConfig.validate` and the session's TLS
+    context construction so both reject an unusable CA bundle path with
+    the same diagnosis.  An unusable path is a configuration error, not a
+    transient transport failure, so callers must not retry it.
+    """
+    if not os.path.isfile(ca_path):
+        return f"websocket_ca does not name an existing file: {ca_path}"
+    if not os.access(ca_path, os.R_OK):
+        return f"websocket_ca names a file that is not readable: {ca_path}"
+    return None
 
 
 def _validate_websocket_url(url: str) -> str:
@@ -81,7 +97,11 @@ class MeshtasticConfig:
         Optional PEM CA bundle path for ``wss://`` connections.  Only valid
         when *websocket_url* uses ``wss://``.  Passing a CA bundle instructs
         Python's ``ssl.create_default_context(cafile=...)`` to replace the
-        system trust store rather than augment it.
+        system trust store rather than augment it.  When set, the path must
+        name an existing, readable file; :meth:`validate` rejects anything
+        else, and the session re-checks the path when building the TLS
+        context so a file that becomes unusable after startup fails as a
+        configuration error instead of a retried connection failure.
     default_channel:
         Default radio channel index for outbound messages.
     channel_mapping:
@@ -327,6 +347,9 @@ class MeshtasticConfig:
                 raise MeshtasticConfigError(
                     "websocket_ca is only valid with a wss:// websocket_url"
                 )
+            ca_problem = websocket_ca_path_problem(self.websocket_ca)
+            if ca_problem is not None:
+                raise MeshtasticConfigError(ca_problem)
         if type(self.max_text_parts) is not int or not 1 <= self.max_text_parts <= 128:
             raise MeshtasticConfigError(
                 "max_text_parts must be an integer between 1 and 128"

@@ -30,7 +30,11 @@ from medre.adapters.meshtastic.errors import (
     MeshtasticSendError,
 )
 from medre.adapters.meshtastic.startup_info import LoRaRadioFacts
-from medre.config.adapters.meshtastic import MeshtasticConfig
+from medre.config.adapters.meshtastic import (
+    MeshtasticConfig,
+    websocket_ca_path_problem,
+)
+from medre.config.adapters.meshtastic_errors import MeshtasticConfigError
 
 _logger = logging.getLogger(__name__)
 
@@ -1333,6 +1337,8 @@ class MeshtasticSession:
         ------
         MeshtasticConnectionError
             If the client cannot be created.
+        MeshtasticConfigError
+            If the configured websocket CA bundle path is unusable.
         """
 
         def cancellation_kwargs(factory: Callable[..., Any]) -> dict[str, Any]:
@@ -1416,11 +1422,26 @@ class MeshtasticSession:
                     self._config.websocket_ca
                     and urlsplit(self._config.websocket_url).scheme == "wss"
                 ):
+                    # A CA bundle path that passed startup validation can
+                    # become unusable before (or between) reconnects. An
+                    # unusable path is a configuration error, not an offline
+                    # transport: raise MeshtasticConfigError so callers fail
+                    # fast instead of retrying with backoff.
+                    ca_path = self._config.websocket_ca
+                    ca_problem = websocket_ca_path_problem(ca_path)
+                    if ca_problem is not None:
+                        raise MeshtasticConfigError(ca_problem)
                     # ssl.create_default_context(cafile=...) replaces the
                     # system trust store rather than augmenting it.
-                    ws_kwargs["tlsContext"] = ssl.create_default_context(
-                        cafile=self._config.websocket_ca
-                    )
+                    try:
+                        ws_kwargs["tlsContext"] = ssl.create_default_context(
+                            cafile=ca_path
+                        )
+                    except OSError as exc:
+                        raise MeshtasticConfigError(
+                            f"websocket_ca could not be loaded as a CA "
+                            f"bundle: {ca_path}: {exc}"
+                        ) from exc
                 try:
                     return WebSocketInterface(**ws_kwargs)
                 except ImportError as exc:
@@ -1434,9 +1455,10 @@ class MeshtasticSession:
                 raise MeshtasticConnectionError(
                     f"Unsupported connection_type: {conn!r}"
                 )
-        except (MeshtasticConnectionError, ImportError):
-            # Missing transport modules need an installation fix; retrying them
-            # as an offline radio would leave a permanently degraded instance.
+        except (MeshtasticConfigError, MeshtasticConnectionError, ImportError):
+            # Missing transport modules need an installation fix and invalid
+            # configuration needs an operator fix; retrying either as an
+            # offline radio would leave a permanently degraded instance.
             raise
         except Exception as exc:
             raise MeshtasticConnectionError(
@@ -2084,6 +2106,33 @@ class MeshtasticSession:
                     if self._stop_requested:
                         return
                     raise
+                except MeshtasticConfigError as exc:
+                    # An unusable CA bundle path cannot be healed by backoff.
+                    # Stop retrying and surface one actionable error rather
+                    # than cycling a permanently invalid configuration.
+                    failed_client = self._invalidate_client()
+                    self._unsubscribe_callbacks()
+                    if failed_client is not None:
+                        try:
+                            close_fn = getattr(failed_client, "close", None)
+                            if close_fn is not None:
+                                close_fn()
+                        except Exception:
+                            self._logger.debug(
+                                "MeshtasticSession %s failed to close client "
+                                "after configuration error",
+                                self._adapter_id,
+                                exc_info=True,
+                            )
+                    self._last_error = str(exc)
+                    self._logger.error(
+                        "MeshtasticSession %s stopped reconnecting: "
+                        "configuration error: %s",
+                        self._adapter_id,
+                        exc,
+                    )
+                    self._notify_health_change()
+                    return
                 except Exception as exc:
                     # A replacement may have been activated before callback
                     # subscription or node refresh failed. Retire it now rather

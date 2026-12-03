@@ -92,11 +92,15 @@ def test_native_form_validates_connection_choices(
 
 
 def test_native_form_accepts_optional_websocket_ca(monkeypatch, tmp_path):
+    ca_path = tmp_path / "radio-ca.pem"
+    ca_path.write_text(
+        "-----BEGIN CERTIFICATE-----\nZm9v\n" "-----END CERTIFICATE-----\n"
+    )
     values = _run_native_form(
         monkeypatch,
         tmp_path,
-        ["websocket", "wss://radio.example.org/api/v1/ws", "/etc/ssl/radio-ca.pem"],
+        ["websocket", "wss://radio.example.org/api/v1/ws", str(ca_path)],
     )
     assert values["connection_type"] == "websocket"
     assert values["websocket_url"] == "wss://radio.example.org/api/v1/ws"
-    assert values["websocket_ca"] == "/etc/ssl/radio-ca.pem"
+    assert values["websocket_ca"] == str(ca_path)
