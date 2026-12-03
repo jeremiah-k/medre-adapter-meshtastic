@@ -15,7 +15,7 @@ def test_native_setup_fields_are_sdk_free_and_named_for_the_config_model():
     assert names <= {field.name for field in model_fields(config_model)}
     assert len(names) == len(fields)
     transport = next(field for field in fields if field.name == "connection_type")
-    assert transport.choices == ("tcp", "serial", "ble")
+    assert transport.choices == ("tcp", "serial", "ble", "websocket")
     for field in fields:
         if field.name != "connection_type":
             assert field.active_when is not None
@@ -26,6 +26,14 @@ def test_tcp_port_can_use_the_protocol_default():
         field for field in adapter_spec().native_setup_fields if field.name == "port"
     )
     assert not port.required
+
+
+def test_websocket_ca_is_optional_and_url_is_required():
+    fields = {field.name: field for field in adapter_spec().native_setup_fields}
+    assert fields["websocket_url"].required
+    assert fields["websocket_url"].active_when == ("connection_type", "websocket")
+    assert not fields["websocket_ca"].required
+    assert fields["websocket_ca"].active_when == ("connection_type", "websocket")
 
 
 def _run_native_form(monkeypatch, tmp_path, answers, secret=""):
@@ -61,6 +69,12 @@ def _run_native_form(monkeypatch, tmp_path, answers, secret=""):
         ("tcp", ["radio.example.org", ""], "host", "radio.example.org"),
         ("serial", ["/dev/ttyUSB0"], "serial_port", "/dev/ttyUSB0"),
         ("ble", ["AA:BB:CC:DD:EE:FF"], "ble_address", "AA:BB:CC:DD:EE:FF"),
+        (
+            "websocket",
+            ["wss://radio.example.org/api/v1/ws", ""],
+            "websocket_url",
+            "wss://radio.example.org/api/v1/ws",
+        ),
     ],
 )
 def test_native_form_validates_connection_choices(
@@ -70,6 +84,19 @@ def test_native_form_validates_connection_choices(
     assert values["connection_type"] == mode
     assert values[key] == value
     assert "port" not in values
+    assert "websocket_ca" not in values
     assert "host" not in values or mode == "tcp"
     assert "serial_port" not in values or mode == "serial"
     assert "ble_address" not in values or mode == "ble"
+    assert "websocket_url" not in values or mode == "websocket"
+
+
+def test_native_form_accepts_optional_websocket_ca(monkeypatch, tmp_path):
+    values = _run_native_form(
+        monkeypatch,
+        tmp_path,
+        ["websocket", "wss://radio.example.org/api/v1/ws", "/etc/ssl/radio-ca.pem"],
+    )
+    assert values["connection_type"] == "websocket"
+    assert values["websocket_url"] == "wss://radio.example.org/api/v1/ws"
+    assert values["websocket_ca"] == "/etc/ssl/radio-ca.pem"

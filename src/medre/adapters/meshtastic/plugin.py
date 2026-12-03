@@ -16,7 +16,7 @@ def adapter_spec() -> AdapterSpec:
             NativeSetupField(
                 "connection_type",
                 "Radio connection type",
-                choices=("tcp", "serial", "ble"),
+                choices=("tcp", "serial", "ble", "websocket"),
             ),
             NativeSetupField(
                 "host", "TCP hostname", active_when=("connection_type", "tcp")
@@ -37,6 +37,17 @@ def adapter_spec() -> AdapterSpec:
                 "ble_address",
                 "BLE device address",
                 active_when=("connection_type", "ble"),
+            ),
+            NativeSetupField(
+                "websocket_url",
+                "WebSocket URL (ws:// or wss://)",
+                active_when=("connection_type", "websocket"),
+            ),
+            NativeSetupField(
+                "websocket_ca",
+                "CA bundle path for wss:// (blank uses the system trust store)",
+                required=False,
+                active_when=("connection_type", "websocket"),
             ),
         ),
         stopped_state_declaration=SymbolRef(
@@ -81,6 +92,8 @@ def adapter_spec() -> AdapterSpec:
             "port",
             "serial_port",
             "ble_address",
+            "websocket_url",
+            "websocket_ca",
             "channel_mapping",
         ),
         native_detection_priority=30,
