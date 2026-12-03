@@ -69,13 +69,12 @@ store with the supplied bundle rather than augmenting it. Omit `websocket_ca`
 to verify `wss://` certificates against the system trust store.
 
 The adapter imports `meshtastic.websocket_interface.WebSocketInterface` lazily
-only when `connection_type: websocket` is selected. Using this transport
-requires an `mtjk` release that includes `WebSocketInterface` and its optional
-`[websocket]` dependency (`mtjk[websocket]`), which will be exposed via this
-adapter's opt-in `[websocket]` extra once that upstream release is published.
-When the WebSocket transport module is absent, startup fails immediately with
-an actionable `ImportError` naming the `[websocket]` extra rather than retrying
-as an offline radio.
+only when `connection_type: websocket` is selected. The transport ships with
+the `mtjk` client library — `websockets` is a base dependency, so no optional
+extra is involved. When the installed client library lacks the WebSocket
+transport, the installation is broken: startup fails immediately with an
+actionable `ImportError` directing an upgrade or reinstall of the client
+library rather than retrying as an offline radio.
 
 ## Verify
 

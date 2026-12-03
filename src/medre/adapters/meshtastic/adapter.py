@@ -37,8 +37,8 @@ The adapter supports five connection types configured via
     the system trust store rather than augmenting it.
 
 All non-fake modes require the ``mtjk`` package (and ``"websocket"`` requires
-an ``mtjk`` release carrying ``WebSocketInterface`` with the ``[websocket]``
-extra).  Client creation is delegated to the
+an ``mtjk`` release carrying ``WebSocketInterface``).  Client creation is
+delegated to the
 :class:`~medre.adapters.meshtastic.session.MeshtasticSession`, which can be
 overridden in tests or monkeypatched with fake modules.
 

@@ -45,10 +45,11 @@ _LIVENESS_INITIAL_DELAY_SECONDS: float = 5.0
 # Maximum transient retry attempts for outbound send.
 _MAX_SEND_RETRIES: int = 3
 
-# Actionable startup error when the optional WebSocket transport or extra is absent.
-_WEBSOCKET_EXTRA_IMPORT_ERROR: str = (
-    "WebSocket transport requires the [websocket] extra "
-    "(mtjk[websocket]): install 'medre-adapter-meshtastic[websocket]'"
+# Actionable startup error when the installed client library does not
+# provide the WebSocket transport.
+_WEBSOCKET_TRANSPORT_IMPORT_ERROR: str = (
+    "The installed Meshtastic client library (mtjk) does not provide the "
+    "WebSocket transport; upgrade or reinstall mtjk"
 )
 
 
@@ -1402,7 +1403,7 @@ class MeshtasticSession:
                         WebSocketInterface,  # no py.typed / pyi stubs
                     )
                 except ImportError as exc:
-                    raise ImportError(_WEBSOCKET_EXTRA_IMPORT_ERROR) from exc
+                    raise ImportError(_WEBSOCKET_TRANSPORT_IMPORT_ERROR) from exc
 
                 timeout_seconds = self._config.sync_timeout_ms / 1000
                 ws_kwargs: dict[str, Any] = {
@@ -1422,14 +1423,13 @@ class MeshtasticSession:
                     )
                 try:
                     return WebSocketInterface(**ws_kwargs)
-                except Exception as exc:
-                    # mtjk reports a missing websocket extra at construction
-                    # time, either as an ImportError from its lazy websockets
-                    # import or as an error message naming the extra.
-                    message = str(exc).lower()
-                    if isinstance(exc, ImportError) or "websocket extra" in message:
-                        raise ImportError(_WEBSOCKET_EXTRA_IMPORT_ERROR) from exc
-                    raise
+                except ImportError as exc:
+                    # mtjk converts its lazy websockets import failure into an
+                    # ImportError subclass (including a dual StreamInterfaceError
+                    # base) raised at construction time. Detection is by type:
+                    # a broken client installation must not be retried as an
+                    # offline radio, and any other failure stays retryable.
+                    raise ImportError(_WEBSOCKET_TRANSPORT_IMPORT_ERROR) from exc
             else:
                 raise MeshtasticConnectionError(
                     f"Unsupported connection_type: {conn!r}"
