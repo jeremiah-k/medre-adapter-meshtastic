@@ -11,7 +11,7 @@ handshakes use the smaller of that budget and ten seconds.
 An unavailable transport or an expired initial wait MUST leave the adapter
 started and degraded, with recovery supervision active. Other adapters can then
 start, and routes involving this instance remain eligible. Invalid configuration,
-missing native dependencies (including an absent optional WebSocket transport
+missing native dependencies (including an absent WebSocket transport
 module), and initial callback setup errors remain startup failures.
 
 Active admin-channel liveness probing applies only to `connection_type: tcp`,
