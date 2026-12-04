@@ -10,8 +10,12 @@ Covers uncovered lines in session.py:
 from __future__ import annotations
 
 import asyncio
+import os
+import ssl
 import sys
+import threading
 import types
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -20,6 +24,7 @@ import pytest
 from medre.adapters.meshtastic.errors import MeshtasticConnectionError
 from medre.adapters.meshtastic.session import MeshtasticSession
 from medre.config.adapters.meshtastic import MeshtasticConfig
+from medre.config.adapters.meshtastic_errors import MeshtasticConfigError
 
 
 def _make_session(
@@ -265,6 +270,523 @@ class TestCreateClientBle:
             MeshtasticConnectionError, match="config.ble_address must be set"
         ):
             session._create_client()
+
+
+# ===================================================================
+# _create_client WebSocket branch
+# ===================================================================
+
+
+class TestCreateClientWebsocket:
+    """MeshtasticSession._create_client WebSocket connection branch."""
+
+    def test_websocket_ws_creates_interface_with_timeouts(self, monkeypatch) -> None:
+        """ws:// creates WebSocketInterface with url, timeout, and capped connectTimeout."""
+        captured: dict[str, Any] = {}
+
+        def fake_ws(
+            *,
+            url: str,
+            timeout: float,
+            connectTimeout: float,
+            tlsContext: ssl.SSLContext | None = None,
+            cancelEvent: threading.Event | None = None,
+        ) -> str:
+            captured["url"] = url
+            captured["timeout"] = timeout
+            captured["connectTimeout"] = connectTimeout
+            captured["tlsContext"] = tlsContext
+            captured["cancelEvent"] = cancelEvent
+            return "ws_iface"
+
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="ws://radio.local/api/v1/ws",
+        )
+        session = _make_session(config)
+        cancel_event = threading.Event()
+
+        result = session._create_client(cancel_event=cancel_event)
+        assert result == "ws_iface"
+        assert captured == {
+            "url": "ws://radio.local/api/v1/ws",
+            "timeout": 30.0,
+            "connectTimeout": 10.0,
+            "tlsContext": None,
+            "cancelEvent": cancel_event,
+        }
+
+    def test_websocket_connect_timeout_respects_short_sync_timeout(
+        self, monkeypatch
+    ) -> None:
+        """connectTimeout shrinks below 10s when sync_timeout_ms is smaller."""
+        fake_ws = MagicMock(return_value="ws_iface")
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+            sync_timeout_ms=4000,
+        )
+        session = _make_session(config)
+
+        result = session._create_client()
+        assert result == "ws_iface"
+        fake_ws.assert_called_once_with(
+            url="wss://radio.local",
+            timeout=4.0,
+            connectTimeout=4.0,
+        )
+
+    def test_websocket_wss_without_ca_omits_tls_context(self, monkeypatch) -> None:
+        """wss:// without websocket_ca relies on the client library's system trust default."""
+        fake_ws = MagicMock(return_value="ws_iface")
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+        )
+        session = _make_session(config)
+
+        session._create_client()
+        fake_ws.assert_called_once_with(
+            url="wss://radio.local",
+            timeout=30.0,
+            connectTimeout=10.0,
+        )
+        assert "tlsContext" not in fake_ws.call_args.kwargs
+
+    def test_websocket_wss_with_ca_passes_tls_context(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """wss:// with websocket_ca constructs an SSLContext with cafile."""
+        ca_path = tmp_path / "radio-ca.pem"
+        ca_path.write_text(
+            "-----BEGIN CERTIFICATE-----\nZm9v\n" "-----END CERTIFICATE-----\n"
+        )
+        fake_ws = MagicMock(return_value="ws_iface")
+        sentinel_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        create_ctx = MagicMock(return_value=sentinel_ctx)
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+        monkeypatch.setattr(ssl, "create_default_context", create_ctx)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local/api/v1/ws",
+            websocket_ca=str(ca_path),
+        )
+        session = _make_session(config)
+
+        result = session._create_client()
+        assert result == "ws_iface"
+        create_ctx.assert_called_once_with(cafile=str(ca_path))
+        fake_ws.assert_called_once_with(
+            url="wss://radio.local/api/v1/ws",
+            timeout=30.0,
+            connectTimeout=10.0,
+            tlsContext=sentinel_ctx,
+        )
+
+    def test_websocket_ws_with_ca_never_passes_tls_context(self, monkeypatch) -> None:
+        """Unencrypted ws:// ignores websocket_ca even if validate() was bypassed."""
+        fake_ws = MagicMock(return_value="ws_iface")
+        create_ctx = MagicMock()
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+        monkeypatch.setattr(ssl, "create_default_context", create_ctx)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="ws://radio.local",
+            websocket_ca="/etc/ssl/radio-ca.pem",
+        )
+        session = _make_session(config)
+
+        session._create_client()
+        create_ctx.assert_not_called()
+        assert "tlsContext" not in fake_ws.call_args.kwargs
+
+    def test_websocket_missing_ca_raises_config_error(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """An absent CA bundle path fails as configuration, not connection."""
+        fake_ws = MagicMock(return_value="ws_iface")
+        create_ctx = MagicMock()
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+        monkeypatch.setattr(ssl, "create_default_context", create_ctx)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+            websocket_ca=str(tmp_path / "absent-ca.pem"),
+        )
+        session = _make_session(config)
+
+        with pytest.raises(
+            MeshtasticConfigError,
+            match="websocket_ca does not name an existing file",
+        ):
+            session._create_client()
+        create_ctx.assert_not_called()
+        fake_ws.assert_not_called()
+
+    @pytest.mark.skipif(
+        not hasattr(os, "geteuid") or os.geteuid() == 0,
+        reason="root and platforms without geteuid ignore POSIX permission bits",
+    )
+    def test_websocket_unreadable_ca_raises_config_error(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """An unreadable CA bundle path fails as configuration, not connection."""
+        ca_path = tmp_path / "radio-ca.pem"
+        ca_path.write_text(
+            "-----BEGIN CERTIFICATE-----\nZm9v\n" "-----END CERTIFICATE-----\n"
+        )
+        ca_path.chmod(0o000)
+        fake_ws = MagicMock(return_value="ws_iface")
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+            websocket_ca=str(ca_path),
+        )
+        session = _make_session(config)
+
+        with pytest.raises(
+            MeshtasticConfigError,
+            match="websocket_ca names a file that is not readable",
+        ):
+            session._create_client()
+        fake_ws.assert_not_called()
+
+    def test_websocket_ca_load_failure_raises_config_error(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """A CA bundle that fails to load raises configuration, not connection."""
+        ca_path = tmp_path / "radio-ca.pem"
+        ca_path.write_text(
+            "-----BEGIN CERTIFICATE-----\nZm9v\n" "-----END CERTIFICATE-----\n"
+        )
+        fake_ws = MagicMock(return_value="ws_iface")
+
+        def fail_ctx(**_kwargs: Any) -> ssl.SSLContext:
+            raise PermissionError(13, "Permission denied")
+
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+        monkeypatch.setattr(ssl, "create_default_context", fail_ctx)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+            websocket_ca=str(ca_path),
+        )
+        session = _make_session(config)
+
+        with pytest.raises(
+            MeshtasticConfigError,
+            match="websocket_ca could not be loaded as a CA bundle",
+        ):
+            session._create_client()
+        fake_ws.assert_not_called()
+
+    async def test_websocket_missing_ca_does_not_retry_as_offline(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """A missing CA bundle fails start() immediately without reconnect retries."""
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+            websocket_ca=str(tmp_path / "absent-ca.pem"),
+        )
+        session = _make_session(config)
+
+        with pytest.raises(
+            MeshtasticConfigError,
+            match="websocket_ca does not name an existing file",
+        ):
+            await session.start()
+        assert not session.reconnecting
+        assert session._startup_connect_task is None
+        await session.stop()
+
+    async def test_websocket_ca_unusable_after_validation_does_not_retry(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """A CA bundle that turns unusable after validation skips recovery."""
+        ca_path = tmp_path / "radio-ca.pem"
+        ca_path.write_text(
+            "-----BEGIN CERTIFICATE-----\nZm9v\n" "-----END CERTIFICATE-----\n"
+        )
+        fake_ws = MagicMock(return_value="ws_iface")
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+            websocket_ca=str(ca_path),
+        )
+        session = _make_session(config)
+
+        # Simulate the path becoming unusable between startup validation and
+        # TLS context construction: the session-side runtime guard reports the
+        # problem while config.validate() still sees a readable file.
+        monkeypatch.setattr(
+            "medre.adapters.meshtastic.session.websocket_ca_path_problem",
+            lambda _path: f"websocket_ca does not name an existing file: {_path}",
+        )
+
+        with pytest.raises(
+            MeshtasticConfigError,
+            match="websocket_ca does not name an existing file",
+        ):
+            await session.start()
+        assert not session.reconnecting
+        assert session._startup_connect_task is None
+        await session.stop()
+
+    def test_websocket_without_url_raises_connection_error(self, monkeypatch) -> None:
+        """WebSocket connection with websocket_url=None raises MeshtasticConnectionError."""
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+        config = MeshtasticConfig(adapter_id="mesh-1", connection_type="websocket")
+        session = _make_session(config)
+
+        with pytest.raises(
+            MeshtasticConnectionError, match="config.websocket_url must be set"
+        ):
+            session._create_client()
+
+    def test_websocket_missing_module_raises_actionable_import_error(
+        self, monkeypatch
+    ) -> None:
+        """Missing meshtastic.websocket_interface raises an actionable ImportError."""
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+        monkeypatch.setitem(sys.modules, "meshtastic.websocket_interface", None)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+        )
+        session = _make_session(config)
+
+        with pytest.raises(ImportError, match=r"upgrade or reinstall mtjk") as exc_info:
+            session._create_client()
+        assert type(exc_info.value) is ImportError
+        assert "does not provide the WebSocket transport" in str(exc_info.value)
+
+    async def test_websocket_missing_module_does_not_retry_as_offline(
+        self, monkeypatch
+    ) -> None:
+        """Missing WebSocket transport fails start() immediately without reconnect retries."""
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+        monkeypatch.setitem(sys.modules, "meshtastic.websocket_interface", None)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+        )
+        session = _make_session(config)
+
+        with pytest.raises(ImportError, match=r"upgrade or reinstall mtjk"):
+            await session.start()
+        assert not session.reconnecting
+        assert session._startup_connect_task is None
+        await session.stop()
+
+    def test_websocket_construction_dual_base_error_raises_actionable_import_error(
+        self, monkeypatch
+    ) -> None:
+        """A construction-time ImportError with extra bases converts by type alone.
+
+        mtjk raises the missing-websockets ImportError at module import; no
+        dual-base construction error is observed today. The conversion must
+        stay type-only so a future ImportError shape carrying a
+        StreamInterfaceError-style base is still classified as a broken
+        installation instead of a retriable connection failure.
+        """
+
+        class FakeStreamInterfaceError(Exception):
+            """Stands in for StreamInterface.StreamInterfaceError."""
+
+        class FakeMissingTransportError(ImportError, FakeStreamInterfaceError):
+            """Stands in for a hypothetical dual-base construction error."""
+
+        def fake_ws(**_kwargs: Any) -> Any:
+            raise FakeMissingTransportError("websocket transport unavailable here")
+
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+        )
+        session = _make_session(config)
+
+        with pytest.raises(ImportError, match=r"upgrade or reinstall mtjk") as exc_info:
+            session._create_client()
+        assert type(exc_info.value) is ImportError
+        assert "does not provide the WebSocket transport" in str(exc_info.value)
+
+    async def test_websocket_construction_dual_base_error_does_not_retry_as_offline(
+        self, monkeypatch
+    ) -> None:
+        """A dual-base construction ImportError fails start() without retries.
+
+        Detection is type-only: any ImportError raised while constructing the
+        WebSocket interface must fail startup immediately regardless of what
+        other bases the exception carries.
+        """
+
+        class FakeStreamInterfaceError(Exception):
+            """Stands in for StreamInterface.StreamInterfaceError."""
+
+        class FakeMissingTransportError(ImportError, FakeStreamInterfaceError):
+            """Stands in for a hypothetical dual-base construction error."""
+
+        def fake_ws(**_kwargs: Any) -> Any:
+            raise FakeMissingTransportError("websocket transport unavailable here")
+
+        _setup_fake_module(
+            monkeypatch, "meshtastic.websocket_interface", "WebSocketInterface", fake_ws
+        )
+        monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+        )
+        session = _make_session(config)
+
+        with pytest.raises(ImportError, match=r"upgrade or reinstall mtjk") as exc_info:
+            await session.start()
+        assert type(exc_info.value) is ImportError
+        assert not session.reconnecting
+        assert session._startup_connect_task is None
+        await session.stop()
+
+    def test_websocket_does_not_enable_tcp_liveness_probe(self) -> None:
+        """Active TCP admin liveness probing stays disabled for WebSocket sessions."""
+        config = MeshtasticConfig(
+            adapter_id="mesh-1",
+            connection_type="websocket",
+            websocket_url="wss://radio.local",
+            tcp_liveness_interval_seconds=60.0,
+        )
+        session = _make_session(config)
+        assert session._tcp_liveness_enabled is False
+
+
+# ===================================================================
+# _install_client disconnect-before-subscription window
+# ===================================================================
+
+
+class TestInstallClientDisconnectBeforeSubscription:
+    """A client that died before installation must not be held as healthy.
+
+    mtjk publishes ``meshtastic.connection.lost`` once per connection and
+    clears ``isConnected`` before queuing that publication, so a client whose
+    event is already clear at install time can never deliver a disconnect
+    notification to a later subscriber. Serial, BLE, and WebSocket sessions
+    have no liveness probe to re-detect the loss.
+    """
+
+    @staticmethod
+    def _install_recorders(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+        calls: dict[str, int] = {"subscribe": 0, "refresh": 0}
+        monkeypatch.setattr(
+            MeshtasticSession,
+            "_subscribe_callbacks",
+            lambda _self: calls.__setitem__("subscribe", calls["subscribe"] + 1),
+        )
+        monkeypatch.setattr(
+            MeshtasticSession,
+            "_refresh_node_id",
+            lambda _self: calls.__setitem__("refresh", calls["refresh"] + 1),
+        )
+        return calls
+
+    def test_disconnected_client_raises_and_skips_subscription(
+        self, monkeypatch
+    ) -> None:
+        """A client whose isConnected event is already clear fails installation."""
+        session = _make_session()
+        calls = self._install_recorders(monkeypatch)
+        dead = SimpleNamespace(isConnected=threading.Event())
+
+        with pytest.raises(
+            MeshtasticConnectionError,
+            match="disconnected before callback subscription",
+        ):
+            session._install_client(dead)
+        assert calls == {"subscribe": 0, "refresh": 0}
+
+    def test_connected_client_installs_and_subscribes(self, monkeypatch) -> None:
+        """A client whose isConnected event is still set installs normally."""
+        session = _make_session()
+        calls = self._install_recorders(monkeypatch)
+        alive = SimpleNamespace(isConnected=threading.Event())
+        alive.isConnected.set()
+
+        session._install_client(alive)
+        assert calls == {"subscribe": 1, "refresh": 1}
+
+    def test_client_without_isconnected_attribute_installs(self, monkeypatch) -> None:
+        """Doubles without an isConnected event skip the connectivity check."""
+        session = _make_session()
+        calls = self._install_recorders(monkeypatch)
+        bare = SimpleNamespace()
+
+        session._install_client(bare)
+        assert calls == {"subscribe": 1, "refresh": 1}
 
 
 # ===================================================================

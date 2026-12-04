@@ -21,8 +21,9 @@ _NOTES = (
     "host-file capture; an ordinary power cycle normally preserves stored "
     "settings, but a factory reset or destructive reflash may erase them",
     "a file snapshot cannot prove exclusive radio ownership; verify the "
-    "configured TCP endpoint (which may be remote), or the selected serial "
-    "or Bluetooth device and its exclusive use, before restarting",
+    "configured TCP or WebSocket endpoint (which may be remote), or the "
+    "selected serial or Bluetooth device and its exclusive use, before "
+    "restarting",
 )
 
 
@@ -54,6 +55,10 @@ class MeshtasticStoppedState:
         connection_type = getattr(config, "connection_type", "")
         if connection_type == "tcp":
             instruction = "verify the configured TCP endpoint and exclusive radio use"
+        elif connection_type == "websocket":
+            instruction = (
+                "verify the configured WebSocket endpoint and exclusive radio use"
+            )
         elif connection_type in ("serial", "ble"):
             instruction = "verify the selected physical radio and exclusive device use"
         else:

@@ -14,6 +14,7 @@ from medre_meshtastic_tests.helpers.async_utils import wait_until
 from medre.adapters.meshtastic.errors import MeshtasticConnectionError
 from medre.adapters.meshtastic.session import MeshtasticSession
 from medre.config.adapters.meshtastic import MeshtasticConfig
+from medre.config.adapters.meshtastic_errors import MeshtasticConfigError
 
 
 def _tcp_config(**overrides: object) -> MeshtasticConfig:
@@ -132,6 +133,155 @@ async def test_reconnect_continues_beyond_old_ten_attempt_ceiling(
     assert session.reconnect_attempts == 0
     assert session.diagnostics().reconnect_total_attempts == 11
     assert session.client is replacement
+
+
+async def test_reconnect_stops_on_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """An unusable CA bundle path ends recovery instead of cycling retries."""
+    ca_path = tmp_path / "radio-ca.pem"
+    ca_path.write_text(
+        "-----BEGIN CERTIFICATE-----\nZm9v\n" "-----END CERTIFICATE-----\n"
+    )
+    session = _session(
+        connection_type="websocket",
+        websocket_url="wss://radio.local",
+        websocket_ca=str(ca_path),
+    )
+    session._started = True
+    session._loop = asyncio.get_running_loop()
+    attempts = 0
+
+    def create_client() -> object:
+        nonlocal attempts
+        attempts += 1
+        # Simulates the runtime guard detecting that the CA bundle turned
+        # unusable after startup validation (e.g. the file was removed).
+        raise MeshtasticConfigError(
+            f"websocket_ca does not name an existing file: {ca_path}"
+        )
+
+    monkeypatch.setattr(
+        MeshtasticSession, "_create_client", lambda _self: create_client()
+    )
+    monkeypatch.setattr(
+        MeshtasticSession, "_reconnect_delay", lambda _self, _attempt: 0.0
+    )
+
+    await session._reconnect_loop()
+
+    assert attempts == 1
+    assert session.reconnecting is False
+    assert session.client is None
+    assert session._last_error == (
+        f"websocket_ca does not name an existing file: {ca_path}"
+    )
+
+
+async def test_reconnect_stops_on_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing transport dependency ends recovery instead of cycling retries."""
+    session = _session(connection_type="websocket", websocket_url="wss://radio.local")
+    session._started = True
+    session._loop = asyncio.get_running_loop()
+    attempts = 0
+
+    def create_client() -> object:
+        nonlocal attempts
+        attempts += 1
+        raise ImportError(
+            "The installed Meshtastic client library (mtjk) does not provide the "
+            "WebSocket transport; upgrade or reinstall mtjk"
+        )
+
+    monkeypatch.setattr(
+        MeshtasticSession, "_create_client", lambda _self: create_client()
+    )
+    monkeypatch.setattr(
+        MeshtasticSession, "_reconnect_delay", lambda _self, _attempt: 0.0
+    )
+
+    await session._reconnect_loop()
+
+    assert attempts == 1
+    assert session.reconnecting is False
+    assert session.client is None
+    assert "does not provide the WebSocket transport" in (session._last_error or "")
+
+
+async def test_reconnect_stops_when_retained_attempt_raises_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retained startup attempt that fails with ImportError after the
+    startup deadline ends recovery instead of re-entering the retry loop."""
+    session = _session(connection_type="websocket", websocket_url="wss://radio.local")
+    session._started = True
+    session._loop = asyncio.get_running_loop()
+    creation_attempts = 0
+
+    async def retained_attempt() -> object:
+        raise ImportError(
+            "The installed Meshtastic client library (mtjk) does not provide the "
+            "WebSocket transport; upgrade or reinstall mtjk"
+        )
+
+    async def create_client_offloop() -> object:
+        nonlocal creation_attempts
+        creation_attempts += 1
+        raise AssertionError("no fresh attempt may follow a permanent ImportError")
+
+    pending = asyncio.create_task(retained_attempt())
+    monkeypatch.setattr(
+        MeshtasticSession, "_create_client_offloop", create_client_offloop
+    )
+
+    await session._reconnect_loop(pending)
+
+    assert creation_attempts == 0
+    assert session.reconnecting is False
+    assert session.client is None
+    assert session._startup_connect_task is None
+    assert "does not provide the WebSocket transport" in (session._last_error or "")
+
+
+@pytest.mark.parametrize("activation", ["startup", "reconnect"])
+async def test_disconnect_during_subscription_recovers(
+    monkeypatch: pytest.MonkeyPatch, activation: str
+) -> None:
+    session = _session(connection_type="websocket", websocket_url="ws://radio.local")
+    dying = SimpleNamespace(isConnected=threading.Event())
+    replacement = SimpleNamespace(isConnected=threading.Event())
+    dying.isConnected.set()
+    replacement.isConnected.set()
+    clients = iter((dying, replacement))
+
+    async def create_client(_session: MeshtasticSession) -> object:
+        return next(clients)
+
+    def subscribe(current: MeshtasticSession) -> None:
+        if current.client is dying:
+            dying.isConnected.clear()
+            # The reader has already published its single loss notification,
+            # but normal notification handling is not yet accepting this client.
+            current._on_connection_lost(interface=dying)
+
+    monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+    monkeypatch.setattr(MeshtasticSession, "_create_client_offloop", create_client)
+    monkeypatch.setattr(MeshtasticSession, "_subscribe_callbacks", subscribe)
+    monkeypatch.setattr(MeshtasticSession, "_refresh_node_id", lambda _self: None)
+    monkeypatch.setattr(MeshtasticSession, "_reconnect_delay", lambda _self, _n: 0.0)
+    try:
+        if activation == "startup":
+            await session.start()
+        else:
+            session._started = True
+            session._loop = asyncio.get_running_loop()
+            await session._reconnect_loop()
+        assert await wait_until(lambda: session.client is replacement, timeout=1.0)
+        assert session.connected
+    finally:
+        await session.stop()
 
 
 async def test_disconnect_during_reconnect_exit_schedules_recovery(

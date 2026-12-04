@@ -31,7 +31,7 @@ def test_core_resolution_resolves_the_referenced_factory():
     )
     assert coverage.state_class == "device_attached"
     assert coverage.files == ()
-    for connection_type in ("tcp", "serial", "ble"):
+    for connection_type in ("tcp", "serial", "ble", "websocket"):
         exclusion = resolved.local_exclusion(
             SimpleNamespace(connection_type=connection_type), adapter_id="radio"
         )
@@ -62,7 +62,12 @@ def test_fake_connectivity_is_stateless():
 
 @pytest.mark.parametrize(
     ("connection_type", "expected"),
-    [("tcp", "TCP endpoint"), ("serial", "physical radio"), ("ble", "physical radio")],
+    [
+        ("tcp", "TCP endpoint"),
+        ("websocket", "WebSocket endpoint"),
+        ("serial", "physical radio"),
+        ("ble", "physical radio"),
+    ],
 )
 def test_device_ownership_is_reported_unsupported(connection_type, expected):
     exclusion = declaration().local_exclusion(
@@ -72,8 +77,17 @@ def test_device_ownership_is_reported_unsupported(connection_type, expected):
     assert exclusion.method == "none"
     assert expected in exclusion.note
     assert "exclusive" in exclusion.note
-    if connection_type == "tcp":
+    if connection_type in ("tcp", "websocket"):
         assert "physically attached to this host" not in exclusion.note
+
+
+def test_websocket_provider_is_device_attached_with_zero_files():
+    coverage = declaration().coverage(
+        SimpleNamespace(connection_type="websocket"), adapter_id="radio"
+    )
+    assert coverage.state_class == "device_attached"
+    assert coverage.files == ()
+    assert any("WebSocket" in note for note in coverage.notes)
 
 
 def test_device_attached_coverage_integrates_without_inventing_host_files(tmp_path):

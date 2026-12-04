@@ -16,11 +16,13 @@ import inspect
 import logging
 import math
 import random
+import ssl
 import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from medre.adapters.meshtastic.compat import HAS_MESHTASTIC
 from medre.adapters.meshtastic.errors import (
@@ -28,7 +30,11 @@ from medre.adapters.meshtastic.errors import (
     MeshtasticSendError,
 )
 from medre.adapters.meshtastic.startup_info import LoRaRadioFacts
-from medre.config.adapters.meshtastic import MeshtasticConfig
+from medre.config.adapters.meshtastic import (
+    MeshtasticConfig,
+    websocket_ca_path_problem,
+)
+from medre.config.adapters.meshtastic_errors import MeshtasticConfigError
 
 _logger = logging.getLogger(__name__)
 
@@ -42,6 +48,13 @@ _LIVENESS_INITIAL_DELAY_SECONDS: float = 5.0
 
 # Maximum transient retry attempts for outbound send.
 _MAX_SEND_RETRIES: int = 3
+
+# Actionable startup error when the installed client library does not
+# provide the WebSocket transport.
+_WEBSOCKET_TRANSPORT_IMPORT_ERROR: str = (
+    "The installed Meshtastic client library (mtjk) does not provide the "
+    "WebSocket transport; upgrade or reinstall mtjk"
+)
 
 
 # Preset coding-rate denominators from firmware MeshRadio.h's
@@ -479,8 +492,15 @@ class MeshtasticSession:
             client = self._client
             started = self._started
             reconnecting = self._reconnecting
-        if client is None or not started or reconnecting:
-            return False
+        return (
+            client is not None
+            and started
+            and not reconnecting
+            and self._native_connected(client)
+        )
+
+    @staticmethod
+    def _native_connected(client: Any) -> bool:
         connected_event = getattr(client, "isConnected", None)
         is_set = getattr(connected_event, "is_set", None)
         if callable(is_set):
@@ -539,6 +559,18 @@ class MeshtasticSession:
             if callback is not None:
                 callback(self._connection_generation, not self._initial_receive_ready)
             self._prepare_initial_ingress()
+        # A client that died between construction and installation has already
+        # spent its single per-connection lost notification, so subscribing now
+        # cannot recover it. mtjk clears isConnected before queuing that
+        # notification, so a cleared event here proves the death happened.
+        # Fail the attempt instead of holding a dead client as healthy: TCP
+        # has the liveness probe as a backstop, but serial, BLE, and WebSocket
+        # sessions have none.
+        if not self._native_connected(client):
+            raise MeshtasticConnectionError(
+                f"{self._config.connection_type} client disconnected "
+                "before callback subscription"
+            )
         self._subscribe_callbacks()
         self._refresh_node_id()
         self._initial_receive_ready = True
@@ -832,6 +864,10 @@ class MeshtasticSession:
                     raise
 
         self._started = True
+        # The reader can publish loss while startup is still suppressing its
+        # callback. Recheck after opening callback admission to cover that gap.
+        if conn != "fake" and client is not None and not self._native_connected(client):
+            self.notify_connection_lost()
         if self._tcp_liveness_enabled:
             self._liveness_task = asyncio.create_task(
                 self._liveness_loop(),
@@ -1324,6 +1360,8 @@ class MeshtasticSession:
         ------
         MeshtasticConnectionError
             If the client cannot be created.
+        MeshtasticConfigError
+            If the configured websocket CA bundle path is unusable.
         """
 
         def cancellation_kwargs(factory: Callable[..., Any]) -> dict[str, Any]:
@@ -1383,13 +1421,70 @@ class MeshtasticSession:
                     address=self._config.ble_address,
                     timeout=self._config.sync_timeout_ms / 1000,
                 )
+            elif conn == "websocket":
+                if not self._config.websocket_url:
+                    raise RuntimeError(
+                        "config.websocket_url must be set for WebSocket connection"
+                    )
+
+                try:
+                    from meshtastic.websocket_interface import (
+                        WebSocketInterface,  # no py.typed / pyi stubs
+                    )
+                except ImportError as exc:
+                    raise ImportError(_WEBSOCKET_TRANSPORT_IMPORT_ERROR) from exc
+
+                timeout_seconds = self._config.sync_timeout_ms / 1000
+                ws_kwargs: dict[str, Any] = {
+                    **cancellation_kwargs(WebSocketInterface),
+                    "url": self._config.websocket_url,
+                    "timeout": timeout_seconds,
+                    "connectTimeout": min(10.0, timeout_seconds),
+                }
+                if (
+                    self._config.websocket_ca
+                    and urlsplit(self._config.websocket_url).scheme == "wss"
+                ):
+                    # A CA bundle path that passed startup validation can
+                    # become unusable before (or between) reconnects. An
+                    # unusable path is a configuration error, not an offline
+                    # transport: raise MeshtasticConfigError so callers fail
+                    # fast instead of retrying with backoff.
+                    ca_path = self._config.websocket_ca
+                    ca_problem = websocket_ca_path_problem(ca_path)
+                    if ca_problem is not None:
+                        raise MeshtasticConfigError(ca_problem)
+                    # ssl.create_default_context(cafile=...) replaces the
+                    # system trust store rather than augmenting it.
+                    try:
+                        ws_kwargs["tlsContext"] = ssl.create_default_context(
+                            cafile=ca_path
+                        )
+                    except OSError as exc:
+                        raise MeshtasticConfigError(
+                            f"websocket_ca could not be loaded as a CA "
+                            f"bundle: {ca_path}: {exc}"
+                        ) from exc
+                try:
+                    return WebSocketInterface(**ws_kwargs)
+                except ImportError as exc:
+                    # In mtjk the missing-websockets failure surfaces as a
+                    # plain ImportError when the module is imported; a
+                    # construction-time ImportError is not observed today,
+                    # but conversion here stays type-only so any future
+                    # ImportError shape (whatever its other bases) is still
+                    # treated as a broken installation that must not be
+                    # retried as an offline radio. Any other failure stays
+                    # retryable.
+                    raise ImportError(_WEBSOCKET_TRANSPORT_IMPORT_ERROR) from exc
             else:
                 raise MeshtasticConnectionError(
                     f"Unsupported connection_type: {conn!r}"
                 )
-        except (MeshtasticConnectionError, ImportError):
-            # Missing transport modules need an installation fix; retrying them
-            # as an offline radio would leave a permanently degraded instance.
+        except (MeshtasticConfigError, MeshtasticConnectionError, ImportError):
+            # Missing transport modules need an installation fix and invalid
+            # configuration needs an operator fix; retrying either as an
+            # offline radio would leave a permanently degraded instance.
             raise
         except Exception as exc:
             raise MeshtasticConnectionError(
@@ -2015,6 +2110,11 @@ class MeshtasticSession:
                         # serial/BLE no liveness probe would ever re-detect
                         # the loss.
                         self._reconnecting = False
+                        if not self._native_connected(new_client):
+                            raise MeshtasticConnectionError(
+                                f"{self._config.connection_type} client disconnected "
+                                "during activation"
+                            )
                         if self._reconnect_task is asyncio.current_task():
                             self._reconnect_task = None
                     if self._reconnect_attempts:
@@ -2037,6 +2137,36 @@ class MeshtasticSession:
                     if self._stop_requested:
                         return
                     raise
+                except (MeshtasticConfigError, ImportError) as exc:
+                    # An unusable CA bundle path or a missing transport
+                    # dependency cannot be healed by backoff. Stop retrying
+                    # and surface one actionable error rather than cycling a
+                    # permanent condition: a retained startup attempt that
+                    # fails with ImportError after the startup deadline must
+                    # not re-enter this loop as an offline radio.
+                    failed_client = self._invalidate_client()
+                    self._unsubscribe_callbacks()
+                    if failed_client is not None:
+                        try:
+                            close_fn = getattr(failed_client, "close", None)
+                            if close_fn is not None:
+                                close_fn()
+                        except Exception:
+                            self._logger.debug(
+                                "MeshtasticSession %s failed to close client "
+                                "after a permanent error",
+                                self._adapter_id,
+                                exc_info=True,
+                            )
+                    self._last_error = str(exc)
+                    self._logger.error(
+                        "MeshtasticSession %s stopped reconnecting: " "%s: %s",
+                        self._adapter_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._notify_health_change()
+                    return
                 except Exception as exc:
                     # A replacement may have been activated before callback
                     # subscription or node refresh failed. Retire it now rather

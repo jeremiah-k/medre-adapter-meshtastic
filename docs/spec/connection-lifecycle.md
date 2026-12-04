@@ -5,14 +5,30 @@
 The session MUST run native interface construction outside the asyncio event
 loop. The positive integer sync_timeout_ms setting (default 30000) bounds the
 initial asynchronous wait in milliseconds and supplies the SDK connection and
-configuration phase timeouts. TCP socket connection uses the smaller of that
-budget and ten seconds.
+configuration phase timeouts. TCP socket connection and WebSocket open
+handshakes use the smaller of that budget and ten seconds.
 
 An unavailable transport or an expired initial wait MUST leave the adapter
 started and degraded, with recovery supervision active. Other adapters can then
 start, and routes involving this instance remain eligible. Invalid configuration,
-missing native dependencies, and initial callback setup errors remain startup
-failures.
+missing native dependencies (including an absent WebSocket transport
+module), and initial callback setup errors remain startup failures.
+
+Active admin-channel liveness probing applies only to `connection_type: tcp`,
+where socket keepalive cannot reliably detect half-open peers on operational
+timescales. WebSocket sessions rely on the client library's own ping/pong
+keepalive (a ping every 20 seconds with a hard pong-timeout deadline) and
+close-code failure signaling (such as close code 4001 when another client
+replaces the session), which publish `meshtastic.connection.lost` and drive the
+session reconnect loop directly.
+
+The radio accepts one WebSocket client at a time, so a reconnect following
+close code 4001 takes the slot back from the replacing client and two
+competing clients can displace each other. The capped reconnect backoff
+(starting at `reconnect_backoff_initial_seconds`, ceiling
+`reconnect_backoff_max_seconds`) bounds how often either side retries.
+Operators sharing the radio with another WebSocket client, such as a phone
+app, should expect this contention rather than a permanent yield.
 
 ## Recovery ownership
 

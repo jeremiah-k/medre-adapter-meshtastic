@@ -47,6 +47,35 @@ build routes with guided configuration. Environment overrides use
 extra instances, and troubleshooting, see the
 [Meshtastic setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/meshtastic.md).
 
+### WebSocket transport
+
+Supported `connection_type` values are `fake`, `tcp`, `serial`, `ble`, and
+`websocket`. A WebSocket instance configures `websocket_url` (a `ws://` or
+`wss://` endpoint; bare server URLs default to `/api/v1/ws` in `mtjk`) and an
+optional `websocket_ca` PEM CA bundle path for `wss://` endpoints:
+
+```yaml
+adapters:
+  meshtastic:
+    radio-ws:
+      connection_type: websocket
+      websocket_url: wss://meshtastic.local/api/v1/ws
+      websocket_ca: /etc/ssl/meshtastic-ca.pem
+```
+
+When `websocket_ca` is set, the adapter builds an SSL context with
+`ssl.create_default_context(cafile=...)`, which replaces Python's system trust
+store with the supplied bundle rather than augmenting it. Omit `websocket_ca`
+to verify `wss://` certificates against the system trust store.
+
+The adapter imports `meshtastic.websocket_interface.WebSocketInterface` lazily
+only when `connection_type: websocket` is selected. The transport ships with
+the `mtjk` client library — `websockets` is a base dependency, so no optional
+extra is involved. When the installed client library lacks the WebSocket
+transport, the installation is broken: startup fails immediately with an
+actionable `ImportError` directing an upgrade or reinstall of the client
+library rather than retrying as an offline radio.
+
 ## Verify
 
 Confirm the installed adapter and the saved configuration resolve:

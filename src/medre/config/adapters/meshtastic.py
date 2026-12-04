@@ -9,8 +9,10 @@ passing it to :class:`MeshtasticAdapter`.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Literal, Self
+from urllib.parse import urlsplit
 
 from medre.core.rendering.attribution import (
     TRUNCATABLE_RELAY_LABELS,
@@ -19,7 +21,50 @@ from medre.core.rendering.attribution import (
 
 from medre.config.adapters.meshtastic_errors import MeshtasticConfigError
 
-__all__ = ["MeshtasticConfig"]
+__all__ = ["MeshtasticConfig", "websocket_ca_path_problem"]
+
+
+def websocket_ca_path_problem(ca_path: str) -> str | None:
+    """Describe why *ca_path* cannot serve as a CA bundle, or return ``None``.
+
+    Shared by :meth:`MeshtasticConfig.validate` and the session's TLS
+    context construction so both reject an unusable CA bundle path with
+    the same diagnosis.  An unusable path is a configuration error, not a
+    transient transport failure, so callers must not retry it.
+    """
+    if not os.path.isfile(ca_path):
+        return f"websocket_ca does not name an existing file: {ca_path}"
+    if not os.access(ca_path, os.R_OK):
+        return f"websocket_ca names a file that is not readable: {ca_path}"
+    return None
+
+
+def _validate_websocket_url(url: str) -> str:
+    """Validate a WebSocket endpoint URL and return its normalized scheme."""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise MeshtasticConfigError(
+            "websocket_url must not contain whitespace or control characters"
+        )
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise MeshtasticConfigError(
+            "websocket_url has an invalid host or port"
+        ) from exc
+    if parts.scheme not in ("ws", "wss"):
+        raise MeshtasticConfigError("websocket_url must use a ws:// or wss:// scheme")
+    if not parts.hostname:
+        raise MeshtasticConfigError("websocket_url must include a host")
+    if port == 0:
+        raise MeshtasticConfigError("websocket_url has an invalid host or port")
+    if parts.username is not None or parts.password is not None:
+        raise MeshtasticConfigError("websocket_url must not include credentials")
+    if parts.query or parts.fragment:
+        raise MeshtasticConfigError(
+            "websocket_url must not include a query string or fragment"
+        )
+    return parts.scheme
 
 
 @dataclass(frozen=True)
@@ -32,8 +77,8 @@ class MeshtasticConfig:
     adapter_id:
         Unique identifier for this adapter instance.
     connection_type:
-        Connection mode: ``"fake"``, ``"tcp"``, ``"serial"``, or ``"ble"``.
-        Defaults to ``"fake"`` for testing without hardware.
+        Connection mode: ``"fake"``, ``"tcp"``, ``"serial"``, ``"ble"``, or
+        ``"websocket"``.  Defaults to ``"fake"`` for testing without hardware.
     host:
         Hostname or IP for TCP connections.
     port:
@@ -43,6 +88,20 @@ class MeshtasticConfig:
     ble_address:
         BLE MAC address for BLE connections.  Required when
         *connection_type* is ``"ble"``.
+    websocket_url:
+        WebSocket endpoint URL (``ws://`` or ``wss://``) for WebSocket
+        connections.  Required when *connection_type* is ``"websocket"``.
+        A bare server URL defaults to path ``/api/v1/ws`` in the client
+        library.
+    websocket_ca:
+        Optional PEM CA bundle path for ``wss://`` connections.  Only valid
+        when *websocket_url* uses ``wss://``.  Passing a CA bundle instructs
+        Python's ``ssl.create_default_context(cafile=...)`` to replace the
+        system trust store rather than augment it.  When set, the path must
+        name an existing, readable file; :meth:`validate` rejects anything
+        else, and the session re-checks the path when building the TLS
+        context so a file that becomes unusable after startup fails as a
+        configuration error instead of a retried connection failure.
     default_channel:
         Default radio channel index for outbound messages.
     channel_mapping:
@@ -163,7 +222,7 @@ class MeshtasticConfig:
         finite count ceiling and continue until shutdown. Default: ``30``.
     tcp_liveness_interval_seconds:
         Interval between active TCP round-trip probes. ``0`` disables active
-        probing. Serial/BLE are unaffected. Default: ``60``.
+        probing. Serial, BLE, and WebSocket are unaffected. Default: ``60``.
     tcp_liveness_timeout_seconds:
         Maximum time to wait for a TCP liveness probe metadata response before
         triggering session-level client recreation. Default: ``30``.
@@ -185,11 +244,13 @@ class MeshtasticConfig:
     """
 
     adapter_id: str
-    connection_type: Literal["fake", "tcp", "serial", "ble"] = "fake"
+    connection_type: Literal["fake", "tcp", "serial", "ble", "websocket"] = "fake"
     host: str | None = None
     port: int | None = None
     serial_port: str | None = None
     ble_address: str | None = None
+    websocket_url: str | None = None
+    websocket_ca: str | None = None
     origin_label: str = ""
     default_channel: int = 0
     channel_mapping: dict[int, str] = field(default_factory=dict)
@@ -227,9 +288,9 @@ class MeshtasticConfig:
         """
         if not self.adapter_id:
             raise MeshtasticConfigError("adapter_id must be non-empty")
-        if self.connection_type not in ("fake", "tcp", "serial", "ble"):
+        if self.connection_type not in ("fake", "tcp", "serial", "ble", "websocket"):
             raise MeshtasticConfigError(
-                f"connection_type must be one of fake/tcp/serial/ble, "
+                f"connection_type must be one of fake/tcp/serial/ble/websocket, "
                 f"got {self.connection_type!r}"
             )
         if self.message_delay_seconds < 0:
@@ -253,6 +314,42 @@ class MeshtasticConfig:
             raise MeshtasticConfigError(
                 "ble_address is required when connection_type is 'ble'"
             )
+        if self.websocket_url is not None and not isinstance(self.websocket_url, str):
+            raise MeshtasticConfigError(
+                f"websocket_url must be a str or None, "
+                f"got {type(self.websocket_url).__name__}"
+            )
+        if self.websocket_ca is not None and not isinstance(self.websocket_ca, str):
+            raise MeshtasticConfigError(
+                f"websocket_ca must be a str or None, "
+                f"got {type(self.websocket_ca).__name__}"
+            )
+        if self.websocket_ca is not None and not self.websocket_ca.strip():
+            raise MeshtasticConfigError(
+                "websocket_ca must be a non-empty path when set"
+            )
+        websocket_scheme: str | None = None
+        if self.connection_type == "websocket":
+            if not self.websocket_url:
+                raise MeshtasticConfigError(
+                    "websocket_url is required when connection_type is 'websocket'"
+                )
+            websocket_scheme = _validate_websocket_url(self.websocket_url)
+        if self.websocket_ca is not None:
+            if websocket_scheme is None and self.websocket_url:
+                try:
+                    parts = urlsplit(self.websocket_url)
+                    if parts.hostname:
+                        websocket_scheme = parts.scheme
+                except ValueError:
+                    websocket_scheme = None
+            if websocket_scheme != "wss":
+                raise MeshtasticConfigError(
+                    "websocket_ca is only valid with a wss:// websocket_url"
+                )
+            ca_problem = websocket_ca_path_problem(self.websocket_ca)
+            if ca_problem is not None:
+                raise MeshtasticConfigError(ca_problem)
         if type(self.max_text_parts) is not int or not 1 <= self.max_text_parts <= 128:
             raise MeshtasticConfigError(
                 "max_text_parts must be an integer between 1 and 128"

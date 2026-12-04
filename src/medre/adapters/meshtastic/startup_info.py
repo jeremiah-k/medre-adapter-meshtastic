@@ -129,8 +129,9 @@ def _endpoint_facts(config: MeshtasticConfig) -> list[dict[str, Any]]:
     """Endpoint facts for the configured connection type, in display order.
 
     The TCP host and port combine into one ``endpoint`` fact rendered as
-    ``host:port`` (host alone when no port is configured); serial and
-    BLE keep their single detail fact.
+    ``host:port`` (host alone when no port is configured); WebSocket
+    reports its configured URL as ``endpoint``; serial and BLE keep their
+    single detail fact.
     """
     facts: list[dict[str, Any]] = [
         {"name": "connection_type", "value": config.connection_type, "label": "link"}
@@ -143,6 +144,14 @@ def _endpoint_facts(config: MeshtasticConfig) -> list[dict[str, Any]]:
                     endpoint = f"[{endpoint}]"
                 endpoint = f"{endpoint}:{config.port}"
             facts.append({"name": "endpoint", "value": endpoint, "label": "endpoint"})
+    elif config.connection_type == "websocket" and config.websocket_url:
+        facts.append(
+            {
+                "name": "endpoint",
+                "value": config.websocket_url,
+                "label": "endpoint",
+            }
+        )
     elif config.connection_type == "serial" and config.serial_port:
         facts.append(
             {"name": "serial_port", "value": config.serial_port, "label": "serial"}
