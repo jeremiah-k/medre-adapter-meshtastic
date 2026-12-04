@@ -1445,11 +1445,14 @@ class MeshtasticSession:
                 try:
                     return WebSocketInterface(**ws_kwargs)
                 except ImportError as exc:
-                    # mtjk converts its lazy websockets import failure into an
-                    # ImportError subclass (including a dual StreamInterfaceError
-                    # base) raised at construction time. Detection is by type:
-                    # a broken client installation must not be retried as an
-                    # offline radio, and any other failure stays retryable.
+                    # In mtjk the missing-websockets failure surfaces as a
+                    # plain ImportError when the module is imported; a
+                    # construction-time ImportError is not observed today,
+                    # but conversion here stays type-only so any future
+                    # ImportError shape (whatever its other bases) is still
+                    # treated as a broken installation that must not be
+                    # retried as an offline radio. Any other failure stays
+                    # retryable.
                     raise ImportError(_WEBSOCKET_TRANSPORT_IMPORT_ERROR) from exc
             else:
                 raise MeshtasticConnectionError(
@@ -2106,10 +2109,13 @@ class MeshtasticSession:
                     if self._stop_requested:
                         return
                     raise
-                except MeshtasticConfigError as exc:
-                    # An unusable CA bundle path cannot be healed by backoff.
-                    # Stop retrying and surface one actionable error rather
-                    # than cycling a permanently invalid configuration.
+                except (MeshtasticConfigError, ImportError) as exc:
+                    # An unusable CA bundle path or a missing transport
+                    # dependency cannot be healed by backoff. Stop retrying
+                    # and surface one actionable error rather than cycling a
+                    # permanent condition: a retained startup attempt that
+                    # fails with ImportError after the startup deadline must
+                    # not re-enter this loop as an offline radio.
                     failed_client = self._invalidate_client()
                     self._unsubscribe_callbacks()
                     if failed_client is not None:
@@ -2120,15 +2126,15 @@ class MeshtasticSession:
                         except Exception:
                             self._logger.debug(
                                 "MeshtasticSession %s failed to close client "
-                                "after configuration error",
+                                "after a permanent error",
                                 self._adapter_id,
                                 exc_info=True,
                             )
                     self._last_error = str(exc)
                     self._logger.error(
-                        "MeshtasticSession %s stopped reconnecting: "
-                        "configuration error: %s",
+                        "MeshtasticSession %s stopped reconnecting: " "%s: %s",
                         self._adapter_id,
+                        type(exc).__name__,
                         exc,
                     )
                     self._notify_health_change()

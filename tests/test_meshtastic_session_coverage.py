@@ -635,13 +635,20 @@ class TestCreateClientWebsocket:
     def test_websocket_construction_dual_base_error_raises_actionable_import_error(
         self, monkeypatch
     ) -> None:
-        """mtjk's dual-base construction error converts to the actionable ImportError."""
+        """A construction-time ImportError with extra bases converts by type alone.
+
+        mtjk raises the missing-websockets ImportError at module import; no
+        dual-base construction error is observed today. The conversion must
+        stay type-only so a future ImportError shape carrying a
+        StreamInterfaceError-style base is still classified as a broken
+        installation instead of a retriable connection failure.
+        """
 
         class FakeStreamInterfaceError(Exception):
             """Stands in for StreamInterface.StreamInterfaceError."""
 
         class FakeMissingTransportError(ImportError, FakeStreamInterfaceError):
-            """Stands in for the dual-base construction error mtjk raises."""
+            """Stands in for a hypothetical dual-base construction error."""
 
         def fake_ws(**_kwargs: Any) -> Any:
             raise FakeMissingTransportError("websocket transport unavailable here")
@@ -666,13 +673,18 @@ class TestCreateClientWebsocket:
     async def test_websocket_construction_dual_base_error_does_not_retry_as_offline(
         self, monkeypatch
     ) -> None:
-        """mtjk's dual-base construction error fails start() without reconnect retries."""
+        """A dual-base construction ImportError fails start() without retries.
+
+        Detection is type-only: any ImportError raised while constructing the
+        WebSocket interface must fail startup immediately regardless of what
+        other bases the exception carries.
+        """
 
         class FakeStreamInterfaceError(Exception):
             """Stands in for StreamInterface.StreamInterfaceError."""
 
         class FakeMissingTransportError(ImportError, FakeStreamInterfaceError):
-            """Stands in for the dual-base construction error mtjk raises."""
+            """Stands in for a hypothetical dual-base construction error."""
 
         def fake_ws(**_kwargs: Any) -> Any:
             raise FakeMissingTransportError("websocket transport unavailable here")

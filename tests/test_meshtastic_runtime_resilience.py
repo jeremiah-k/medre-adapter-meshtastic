@@ -178,6 +178,73 @@ async def test_reconnect_stops_on_configuration_error(
     )
 
 
+async def test_reconnect_stops_on_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing transport dependency ends recovery instead of cycling retries."""
+    session = _session(connection_type="websocket", websocket_url="wss://radio.local")
+    session._started = True
+    session._loop = asyncio.get_running_loop()
+    attempts = 0
+
+    def create_client() -> object:
+        nonlocal attempts
+        attempts += 1
+        raise ImportError(
+            "The installed Meshtastic client library (mtjk) does not provide the "
+            "WebSocket transport; upgrade or reinstall mtjk"
+        )
+
+    monkeypatch.setattr(
+        MeshtasticSession, "_create_client", lambda _self: create_client()
+    )
+    monkeypatch.setattr(
+        MeshtasticSession, "_reconnect_delay", lambda _self, _attempt: 0.0
+    )
+
+    await session._reconnect_loop()
+
+    assert attempts == 1
+    assert session.reconnecting is False
+    assert session.client is None
+    assert "does not provide the WebSocket transport" in (session._last_error or "")
+
+
+async def test_reconnect_stops_when_retained_attempt_raises_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retained startup attempt that fails with ImportError after the
+    startup deadline ends recovery instead of re-entering the retry loop."""
+    session = _session(connection_type="websocket", websocket_url="wss://radio.local")
+    session._started = True
+    session._loop = asyncio.get_running_loop()
+    creation_attempts = 0
+
+    async def retained_attempt() -> object:
+        raise ImportError(
+            "The installed Meshtastic client library (mtjk) does not provide the "
+            "WebSocket transport; upgrade or reinstall mtjk"
+        )
+
+    async def create_client_offloop() -> object:
+        nonlocal creation_attempts
+        creation_attempts += 1
+        raise AssertionError("no fresh attempt may follow a permanent ImportError")
+
+    pending = asyncio.create_task(retained_attempt())
+    monkeypatch.setattr(
+        MeshtasticSession, "_create_client_offloop", create_client_offloop
+    )
+
+    await session._reconnect_loop(pending)
+
+    assert creation_attempts == 0
+    assert session.reconnecting is False
+    assert session.client is None
+    assert session._startup_connect_task is None
+    assert "does not provide the WebSocket transport" in (session._last_error or "")
+
+
 async def test_disconnect_during_reconnect_exit_schedules_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
