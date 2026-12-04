@@ -251,6 +251,7 @@ class TestMeshtasticConfigInvalid:
             ("wss://radio.local:notaport", "invalid host or port"),
             ("wss://[::1", "invalid host or port"),
             ("wss://user:pass@radio.local", "must not include credentials"),
+            ("wss://:pass@radio.local", "must not include credentials"),
             ("wss://radio.local/api/v1/ws?token=1", "query string or fragment"),
             ("wss://radio.local/api/v1/ws#frag", "query string or fragment"),
             (" wss://radio.local", "whitespace or control characters"),
