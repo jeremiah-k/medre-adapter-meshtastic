@@ -15,6 +15,7 @@ import ssl
 import sys
 import threading
 import types
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -718,6 +719,71 @@ class TestCreateClientWebsocket:
         )
         session = _make_session(config)
         assert session._tcp_liveness_enabled is False
+
+
+# ===================================================================
+# _install_client disconnect-before-subscription window
+# ===================================================================
+
+
+class TestInstallClientDisconnectBeforeSubscription:
+    """A client that died before installation must not be held as healthy.
+
+    mtjk publishes ``meshtastic.connection.lost`` once per connection and
+    clears ``isConnected`` before queuing that publication, so a client whose
+    event is already clear at install time can never deliver a disconnect
+    notification to a later subscriber. Serial, BLE, and WebSocket sessions
+    have no liveness probe to re-detect the loss.
+    """
+
+    @staticmethod
+    def _install_recorders(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+        calls: dict[str, int] = {"subscribe": 0, "refresh": 0}
+        monkeypatch.setattr(
+            MeshtasticSession,
+            "_subscribe_callbacks",
+            lambda _self: calls.__setitem__("subscribe", calls["subscribe"] + 1),
+        )
+        monkeypatch.setattr(
+            MeshtasticSession,
+            "_refresh_node_id",
+            lambda _self: calls.__setitem__("refresh", calls["refresh"] + 1),
+        )
+        return calls
+
+    def test_disconnected_client_raises_and_skips_subscription(
+        self, monkeypatch
+    ) -> None:
+        """A client whose isConnected event is already clear fails installation."""
+        session = _make_session()
+        calls = self._install_recorders(monkeypatch)
+        dead = SimpleNamespace(isConnected=threading.Event())
+
+        with pytest.raises(
+            MeshtasticConnectionError,
+            match="disconnected before callback subscription",
+        ):
+            session._install_client(dead)
+        assert calls == {"subscribe": 0, "refresh": 0}
+
+    def test_connected_client_installs_and_subscribes(self, monkeypatch) -> None:
+        """A client whose isConnected event is still set installs normally."""
+        session = _make_session()
+        calls = self._install_recorders(monkeypatch)
+        alive = SimpleNamespace(isConnected=threading.Event())
+        alive.isConnected.set()
+
+        session._install_client(alive)
+        assert calls == {"subscribe": 1, "refresh": 1}
+
+    def test_client_without_isconnected_attribute_installs(self, monkeypatch) -> None:
+        """Doubles without an isConnected event skip the connectivity check."""
+        session = _make_session()
+        calls = self._install_recorders(monkeypatch)
+        bare = SimpleNamespace()
+
+        session._install_client(bare)
+        assert calls == {"subscribe": 1, "refresh": 1}
 
 
 # ===================================================================

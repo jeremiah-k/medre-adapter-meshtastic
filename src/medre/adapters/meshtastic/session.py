@@ -552,6 +552,20 @@ class MeshtasticSession:
             if callback is not None:
                 callback(self._connection_generation, not self._initial_receive_ready)
             self._prepare_initial_ingress()
+        # A client that died between construction and installation has already
+        # spent its single per-connection lost notification, so subscribing now
+        # cannot recover it. mtjk clears isConnected before queuing that
+        # notification, so a cleared event here proves the death happened.
+        # Fail the attempt instead of holding a dead client as healthy: TCP
+        # has the liveness probe as a backstop, but serial, BLE, and WebSocket
+        # sessions have none.
+        connected_event = getattr(client, "isConnected", None)
+        is_set = getattr(connected_event, "is_set", None)
+        if callable(is_set) and not is_set():
+            raise MeshtasticConnectionError(
+                f"{self._config.connection_type} client disconnected "
+                "before callback subscription"
+            )
         self._subscribe_callbacks()
         self._refresh_node_id()
         self._initial_receive_ready = True
