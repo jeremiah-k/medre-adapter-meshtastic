@@ -342,7 +342,10 @@ class TestMeshtasticConfigInvalid:
         ):
             config.validate()
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permission bits")
+    @pytest.mark.skipif(
+        not hasattr(os, "geteuid") or os.geteuid() == 0,
+        reason="root and platforms without geteuid ignore POSIX permission bits",
+    )
     def test_websocket_ca_unreadable_file_raises(self, tmp_path) -> None:
         ca_path = tmp_path / "radio-ca.pem"
         ca_path.write_text(

@@ -456,7 +456,10 @@ class TestCreateClientWebsocket:
         create_ctx.assert_not_called()
         fake_ws.assert_not_called()
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permission bits")
+    @pytest.mark.skipif(
+        not hasattr(os, "geteuid") or os.geteuid() == 0,
+        reason="root and platforms without geteuid ignore POSIX permission bits",
+    )
     def test_websocket_unreadable_ca_raises_config_error(
         self, monkeypatch, tmp_path
     ) -> None:
