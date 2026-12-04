@@ -245,6 +245,45 @@ async def test_reconnect_stops_when_retained_attempt_raises_import_error(
     assert "does not provide the WebSocket transport" in (session._last_error or "")
 
 
+@pytest.mark.parametrize("activation", ["startup", "reconnect"])
+async def test_disconnect_during_subscription_recovers(
+    monkeypatch: pytest.MonkeyPatch, activation: str
+) -> None:
+    session = _session(connection_type="websocket", websocket_url="ws://radio.local")
+    dying = SimpleNamespace(isConnected=threading.Event())
+    replacement = SimpleNamespace(isConnected=threading.Event())
+    dying.isConnected.set()
+    replacement.isConnected.set()
+    clients = iter((dying, replacement))
+
+    async def create_client(_session: MeshtasticSession) -> object:
+        return next(clients)
+
+    def subscribe(current: MeshtasticSession) -> None:
+        if current.client is dying:
+            dying.isConnected.clear()
+            # The reader has already published its single loss notification,
+            # but normal notification handling is not yet accepting this client.
+            current._on_connection_lost(interface=dying)
+
+    monkeypatch.setattr("medre.adapters.meshtastic.session.HAS_MESHTASTIC", True)
+    monkeypatch.setattr(MeshtasticSession, "_create_client_offloop", create_client)
+    monkeypatch.setattr(MeshtasticSession, "_subscribe_callbacks", subscribe)
+    monkeypatch.setattr(MeshtasticSession, "_refresh_node_id", lambda _self: None)
+    monkeypatch.setattr(MeshtasticSession, "_reconnect_delay", lambda _self, _n: 0.0)
+    try:
+        if activation == "startup":
+            await session.start()
+        else:
+            session._started = True
+            session._loop = asyncio.get_running_loop()
+            await session._reconnect_loop()
+        assert await wait_until(lambda: session.client is replacement, timeout=1.0)
+        assert session.connected
+    finally:
+        await session.stop()
+
+
 async def test_disconnect_during_reconnect_exit_schedules_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

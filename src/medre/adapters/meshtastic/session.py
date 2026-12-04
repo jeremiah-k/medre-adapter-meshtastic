@@ -492,8 +492,15 @@ class MeshtasticSession:
             client = self._client
             started = self._started
             reconnecting = self._reconnecting
-        if client is None or not started or reconnecting:
-            return False
+        return (
+            client is not None
+            and started
+            and not reconnecting
+            and self._native_connected(client)
+        )
+
+    @staticmethod
+    def _native_connected(client: Any) -> bool:
         connected_event = getattr(client, "isConnected", None)
         is_set = getattr(connected_event, "is_set", None)
         if callable(is_set):
@@ -559,9 +566,7 @@ class MeshtasticSession:
         # Fail the attempt instead of holding a dead client as healthy: TCP
         # has the liveness probe as a backstop, but serial, BLE, and WebSocket
         # sessions have none.
-        connected_event = getattr(client, "isConnected", None)
-        is_set = getattr(connected_event, "is_set", None)
-        if callable(is_set) and not is_set():
+        if not self._native_connected(client):
             raise MeshtasticConnectionError(
                 f"{self._config.connection_type} client disconnected "
                 "before callback subscription"
@@ -859,6 +864,10 @@ class MeshtasticSession:
                     raise
 
         self._started = True
+        # The reader can publish loss while startup is still suppressing its
+        # callback. Recheck after opening callback admission to cover that gap.
+        if conn != "fake" and client is not None and not self._native_connected(client):
+            self.notify_connection_lost()
         if self._tcp_liveness_enabled:
             self._liveness_task = asyncio.create_task(
                 self._liveness_loop(),
@@ -2101,6 +2110,11 @@ class MeshtasticSession:
                         # serial/BLE no liveness probe would ever re-detect
                         # the loss.
                         self._reconnecting = False
+                        if not self._native_connected(new_client):
+                            raise MeshtasticConnectionError(
+                                f"{self._config.connection_type} client disconnected "
+                                "during activation"
+                            )
                         if self._reconnect_task is asyncio.current_task():
                             self._reconnect_task = None
                     if self._reconnect_attempts:
