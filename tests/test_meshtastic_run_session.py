@@ -34,6 +34,11 @@ logging:
   level: WARNING
   format: text
 
+# The session drives pipeline_runner.handle_ingress directly, the inline
+# path a content ceiling refuses; opt this test config out explicitly.
+content_ceiling:
+  enabled: false
+
 storage:
   backend: sqlite
   path: '{db_path}'
