@@ -216,10 +216,10 @@ class MeshtasticConfig:
         Default: ``90``.
     reconnect_backoff_initial_seconds:
         Initial MEDRE session-level reconnect delay after a started adapter
-        loses transport. Default: ``1``.
+        loses transport. Default: ``10.0``.
     reconnect_backoff_max_seconds:
         Maximum MEDRE session-level reconnect delay. Reconnect attempts have no
-        finite count ceiling and continue until shutdown. Default: ``30``.
+        finite count ceiling and continue until shutdown. Default: ``300.0``.
     tcp_liveness_interval_seconds:
         Interval between active TCP round-trip probes. ``0`` disables active
         probing. Serial, BLE, and WebSocket are unaffected. Default: ``60``.
