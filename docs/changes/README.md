@@ -14,3 +14,8 @@ or coordinated-release notes may use descriptive filenames under `unreleased/`.
 
 At release time, fold useful notes into the versioned summary and archive or
 remove the individual note.
+
+See [published releases](https://github.com/jeremiah-k/medre-adapter-meshtastic/releases) for the versioned release notes and artifacts.
+The local release archives, where present, are historical context, not a
+complete list of releases. Notes under `unreleased/` describe pending work;
+merge or archive them at release time rather than treating them as shipped.
