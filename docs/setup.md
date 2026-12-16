@@ -93,9 +93,17 @@ Install the adapter:
 medre adapters install meshtastic
 ```
 
-Save a private `connections.yaml` with one real TCP instance. The common case
-needs the connection type and the node host; the default TCP port is shown in
-[Options](#options):
+Create the radio instance with guided configuration — interactive prompts
+that write a private YAML without contacting the radio:
+
+```bash
+medre config native --transport meshtastic --adapter-id radio-a --output connections.yaml
+```
+
+The prompts ask for the connection type and the fields it requires; the
+default TCP port is shown in [Options](#options). Prefer a hand-written file?
+Save a private `connections.yaml` instead; the common case needs the
+connection type and the node host:
 
 ```yaml
 adapters:
@@ -106,8 +114,28 @@ adapters:
 routes: {}
 ```
 
-Add another adapter instance (a second radio, or a different transport), then
-build routes with [guided
+Add another adapter instance — a second radio, or a different transport — in
+either of two ways:
+
+- Guided: `medre config native --transport PROVIDER --adapter-id NEW_ID --config connections.yaml --output connections-2.yaml`
+  prompts for the new instance only, then writes the complete configuration —
+  existing instances included — to the new file; guided configuration never
+  overwrites an existing file.
+- Hand-written: append the second instance to `connections.yaml` yourself —
+  beside `radio-a` for a second radio, or under its own transport key for any
+  other installed provider.
+
+Build routes with guided configuration, reading the file that holds both
+instances (`connections-2.yaml` from the guided form, the edited
+`connections.yaml` from the hand-written block):
+
+```bash
+medre config bridge --config connections-2.yaml --output bridge.yaml
+```
+
+The wizard selects both instances, maps conversations (the Meshtastic side
+takes a channel number), and sets the message direction. For advanced options
+or existing routes, see [guided
 configuration](https://github.com/jeremiah-k/medre/blob/main/docs/ops/guided-configuration.md).
 
 ### WebSocket connectivity
@@ -180,11 +208,15 @@ their connection type are rejected at load — see
 
 ### Health States
 
-| State     | Meaning                                                         |
-| --------- | --------------------------------------------------------------- |
-| `unknown` | Adapter has not started, or has been stopped                    |
-| `healthy` | Adapter started successfully; client is connected               |
-| `failed`  | Client exists but start did not complete (subscription failure) |
+| State      | Meaning                                                                                                                                                                                                                      |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `unknown`  | Adapter has not started, or has been stopped                                                                                                                                                                                 |
+| `healthy`  | Adapter started successfully; client is connected                                                                                                                                                                            |
+| `degraded` | Started adapter not fully ready: client not connected (initial connection settling, or reconnect recovery running after a lost transport), or client connected while inbound queue pressure is critical or the queue is full |
+| `failed`   | Client exists but start did not complete (subscription failure)                                                                                                                                                              |
+
+An offline radio reports `degraded` while its recovery loop keeps retrying —
+see [Offline startup and recovery](#offline-startup-and-recovery).
 
 ### Delivery Semantics
 
@@ -258,7 +290,7 @@ and shutdown limits.
 | `relay_prefix`                      | unset      | Custom rendering template for relayed text                                                            | Custom presentation                                    |
 
 With `relay_prefix` unset (the default), outbound text composes source-aware
-attribution: cross-transport sources render as
+attribution: known foreign platforms render as
 `[<origin code>] {sender5}/{origin_label}: ` — for example
 `[MA] Alice/MatrixRoom: message` for a Matrix source (the `/label` segment is
 omitted when no label resolved) — while same-transport and unknown origins
