@@ -137,27 +137,34 @@ class MeshtasticConfig:
         the started adapter degraded while its owned attempt and lifetime
         recovery continue in the background.
     relay_prefix:
-        Template string prepended to messages relayed **from** Matrix
-        **to** Meshtastic radio.  Uses Python ``str.format()`` syntax
-        with generic variables: ``{sender}``, ``{sender_short}``,
-        ``{sender_id}``, ``{origin_label}``, ``{platform}``,
-        ``{channel}``, ``{route_id}``.
+        Template string prepended to messages relayed to the Meshtastic
+        radio, regardless of the source transport.  Uses ``str.format``-style
+        named placeholders with generic variables: ``{sender}``,
+        ``{sender_short}``, ``{sender_id}``, ``{origin_label}``,
+        ``{platform}``, ``{channel}``, ``{route_id}``.
 
         Radio displays are constrained: the label variables ``sender``,
         ``sender_short``, and ``origin_label`` additionally accept a
         numeric-suffix truncation form ``{nameN}`` that renders the
         first N Unicode code points (N >= 1).  ``{sender5}`` yields the
-        first five code points of the sender label.  An undeclared
-        variable with a numeric suffix passes through unchanged; see
-        the shared relay-prefix formatter specification for the full
+        first five code points of the sender label.  A placeholder that
+        is not a known variable, or whose numeric-suffix stem is not one
+        of those truncatable labels, is rejected by :meth:`validate`;
+        see the shared relay-prefix formatter specification for the full
         contract.
 
-        Default: ``None`` selects automatic attribution. Matrix sources
-        use the ``{sender5}[M]: `` template (the first five display-name
-        code points followed by ``[M]: ``); other sources use
-        ``{sender_short}: ``. An explicit empty string disables it.
+        Default: ``None`` composes source-aware attribution for any
+        source.  A known foreign source platform renders
+        ``[<origin code>] {sender5}/{origin_label}: `` — for example
+        ``[MA] Alice/MatrixRoom: `` for a Matrix source, with the
+        ``/{origin_label}`` segment omitted when no label resolved and
+        a missing display name falling back to the sender identity —
+        while same-transport and unknown sources render
+        ``{sender_short}: `` with no origin-code tag.  An explicit empty
+        string disables attribution; any other string is a custom
+        template.
 
-        Example: ``"{sender3}[M]: "``
+        Example: ``"{sender3}: "``
     max_text_parts:
         Explicit long-message opt-in from 2 through 128; 1 keeps single-packet
         clipping. Guarded packet waiters retain core ownership through the

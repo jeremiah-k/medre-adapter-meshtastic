@@ -258,7 +258,7 @@ and shutdown limits.
 | `relay_prefix`                      | unset      | Custom rendering template for relayed text                                                            | Custom presentation                                    |
 
 With `relay_prefix` unset (the default), outbound text composes source-aware
-attribution: cross-transport sources render as
+attribution: known foreign platforms render as
 `[<origin code>] {sender5}/{origin_label}: ` — for example
 `[MA] Alice/MatrixRoom: message` for a Matrix source (the `/label` segment is
 omitted when no label resolved) — while same-transport and unknown origins

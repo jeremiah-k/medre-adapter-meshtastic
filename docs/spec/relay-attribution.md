@@ -4,7 +4,8 @@ An omitted or null `relay_prefix` selects composed attribution. Foreign
 sources use `[origin_code] sender5/origin_label: ` — the origin code of
 the source transport (`MA` Matrix, `BC` Bitchat, `TG` Telegram,
 `DS` Discord, `MC` MeshCore, `MT` Meshtastic, `LX` LXMF, `XM` XMPP,
-`SC` SimpleX, `CM` Chatmail), the first five Unicode code points of the
+`SC` SimpleX, `CM` Chatmail, `IR` IRC, `SS` Session), the first five
+Unicode code points of the
 full display name, and the resolved origin label after a slash. Missing
 display names fall back to the source sender identity; a missing origin
 label omits the `/origin_label` segment (`[MA] Alice5: `). The same
