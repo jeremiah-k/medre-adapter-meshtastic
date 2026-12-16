@@ -180,11 +180,15 @@ their connection type are rejected at load — see
 
 ### Health States
 
-| State     | Meaning                                                         |
-| --------- | --------------------------------------------------------------- |
-| `unknown` | Adapter has not started, or has been stopped                    |
-| `healthy` | Adapter started successfully; client is connected               |
-| `failed`  | Client exists but start did not complete (subscription failure) |
+| State      | Meaning                                                                                                                                                                                                                      |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `unknown`  | Adapter has not started, or has been stopped                                                                                                                                                                                 |
+| `healthy`  | Adapter started successfully; client is connected                                                                                                                                                                            |
+| `degraded` | Started adapter not fully ready: client not connected (initial connection settling, or reconnect recovery running after a lost transport), or client connected while inbound queue pressure is critical or the queue is full |
+| `failed`   | Client exists but start did not complete (subscription failure)                                                                                                                                                              |
+
+An offline radio reports `degraded` while its recovery loop keeps retrying —
+see [Offline startup and recovery](#offline-startup-and-recovery).
 
 ### Delivery Semantics
 
