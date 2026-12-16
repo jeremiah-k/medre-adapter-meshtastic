@@ -1264,6 +1264,8 @@ class MeshtasticAdapter(AdapterContract):
 
         try:
             reservations = self._ingress_reservations
+            session: MeshtasticSession | None
+            connection_generation: int | None
             if source_session is not None:
                 if (
                     self._session is not source_session
