@@ -137,6 +137,9 @@ The wizard selects both instances, maps conversations (the Meshtastic side
 takes a channel number), and sets the message direction. For advanced options
 or existing routes, see [guided
 configuration](https://github.com/jeremiah-k/medre/blob/main/docs/ops/guided-configuration.md).
+For complete bridge templates pairing Meshtastic with MeshCore, Bitchat,
+LXMF, Matrix, SimpleX Chat, Chatmail, and XMPP, see
+[examples/README.md](../examples/README.md).
 
 ### WebSocket connectivity
 

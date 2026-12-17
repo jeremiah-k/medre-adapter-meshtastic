@@ -47,6 +47,10 @@ build routes with guided configuration. Environment overrides use
 extra instances, and troubleshooting, see the
 [Meshtastic setup guide](docs/setup.md).
 
+Ready-made bridge templates that combine Meshtastic with MeshCore, Bitchat,
+LXMF, Matrix, SimpleX Chat, Chatmail, and XMPP live in
+[examples/README.md](examples/README.md).
+
 ### WebSocket transport
 
 Supported `connection_type` values are `fake`, `tcp`, `serial`, `ble`, and

@@ -1,0 +1,28 @@
+runtime:
+  name: matrix-meshtastic
+
+storage:
+  backend: sqlite
+
+adapters:
+  matrix:
+    matrix_bridge:
+      homeserver: "https://matrix.example.org"
+      user_id: "@medre:example.org"
+      room_allowlist: ["!room:example.org"]
+      encryption_mode: plaintext
+  meshtastic:
+    meshtastic_radio:
+      connection_type: tcp
+      host: meshtastic.local
+      origin_label: Meshtastic
+
+routes:
+  matrix_meshtastic:
+    source_adapters: [matrix_bridge]
+    dest_adapters: [meshtastic_radio]
+    source_channel: "!room:example.org"
+    dest_channel: "0"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
