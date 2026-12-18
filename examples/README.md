@@ -7,11 +7,14 @@ adapter pair, validated with `medre config check` and `medre routes plan`.
 
 Copy a template, replace the placeholder hosts, rooms, channels, and IDs
 with your own values, then run the two check commands before
-`medre run --config <file>`. No template contains credentials or tokens.
-Supply credentials through environment overrides
-(`MEDRE_ADAPTER__<TOKEN>__<FIELD>`) or the setup commands in the
-[setup guide](../docs/setup.md); see also the main
-[README](../README.md). Partner adapter repositories:
+`medre run --config <file>`.
+
+No template contains credentials or tokens. Supply credentials through
+environment overrides (`MEDRE_ADAPTER__<TOKEN>__<FIELD>`) or the setup
+commands in the [setup guide](../docs/setup.md); see also the main
+[README](../README.md).
+
+Partner adapter repositories:
 [MeshCore](https://github.com/jeremiah-k/medre-adapter-meshcore),
 [Bitchat](https://github.com/jeremiah-k/medre-adapter-bitchat),
 [LXMF](https://github.com/jeremiah-k/medre-adapter-lxmf),
@@ -19,6 +22,8 @@ Supply credentials through environment overrides
 [SimpleX Chat](https://github.com/jeremiah-k/medre-adapter-simplexchat),
 [Chatmail](https://github.com/jeremiah-k/medre-adapter-chatmail),
 [XMPP](https://github.com/jeremiah-k/medre-adapter-xmpp).
+
+## Pick a template by the transports you want to join
 
 Pick a template by the transports you want to join:
 
