@@ -1,6 +1,6 @@
 # medre-adapter-meshtastic
 
-The Meshtastic adapter for MEDRE.
+The Meshtastic adapter for [MEDRE](https://github.com/jeremiah-k/medre).
 
 Use the [Meshtastic setup guide](docs/setup.md) to prepare and test the connection.
 
