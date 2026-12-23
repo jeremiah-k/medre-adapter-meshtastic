@@ -3,6 +3,8 @@
 The Meshtastic adapter for [MEDRE](https://github.com/jeremiah-k/medre).
 
 Use the [Meshtastic setup guide](docs/setup.md) to prepare and test the connection.
+Ready-made bridge configuration templates are in
+[configuration examples](examples/README.md).
 
 ## Install
 
