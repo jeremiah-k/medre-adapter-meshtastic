@@ -3,6 +3,9 @@
 Connect MEDRE to a Meshtastic node over TCP, serial, BLE, or WebSocket.
 Use fake mode for development and tests that do not require a radio.
 
+Ready-made bridge configurations that pair this adapter with other transports
+are in the [configuration examples](../examples/README.md).
+
 Install MEDRE and this adapter in the same environment first — see
 [Install](../README.md#install). The adapter's pinned Meshtastic SDK (`mtjk`)
 installs with it and supplies the `meshtastic` CLI. For fake smoke, guided
