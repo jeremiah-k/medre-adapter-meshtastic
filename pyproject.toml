@@ -6,7 +6,11 @@ description = "meshtastic transport adapter for MEDRE"
 requires-python = ">=3.11"
 classifiers = ["Typing :: Typed"]
 license = "MIT"
-dependencies = ["medre>=0.3.1", 'mtjk==2.7.11.post17', 'PyPubSub==4.0.7']
+dependencies = [
+  "medre>=0.3.1",
+  "mtjk @ git+https://github.com/jeremiah-k/mtjk.git@debf17d8fb0479cae4eaf617d894c8448d604595",
+  "PyPubSub==4.0.7",
+]
 
 [project.urls]
 Repository = "https://github.com/jeremiah-k/medre-adapter-meshtastic"

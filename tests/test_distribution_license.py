@@ -33,10 +33,14 @@ def test_dependency_license_disclosure_references_the_declared_pin():
         if canonicalize_name(dep.name) == "medre":
             continue
         assert dep.name in disclosure, dep
-        pin = next(iter(dep.specifier))
-        assert pin.operator == "=="
-        # The disclosure never restates the version: a bump edits pyproject only.
+        # The disclosure never restates the requirement: a bump edits pyproject only.
         assert str(dep) not in disclosure, dep
+        pin = next(iter(dep.specifier), None)
+        if pin is None:
+            # A direct URL pins its own source; the disclosure names the
+            # distribution without restating the URL.
+            continue
+        assert pin.operator == "=="
         assert f"{dep.name}=={pin.version}" not in disclosure, dep
 
 

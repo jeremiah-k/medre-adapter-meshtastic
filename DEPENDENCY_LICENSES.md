@@ -3,7 +3,7 @@
 The `LICENSE` in this repository covers original MEDRE-authored adapter code
 (MIT), **not** the `mtjk` library it uses.
 
-- `mtjk` at the version pinned in `pyproject.toml`: GPL-3.0-only — [release metadata](https://pypi.org/project/mtjk/).
+- `mtjk` at the source pinned in `pyproject.toml`: GPL-3.0-only — [repository](https://github.com/jeremiah-k/mtjk).
 - `PyPubSub` at the version pinned in `pyproject.toml`: BSD-2-Clause — [release metadata](https://pypi.org/project/Pypubsub/).
   Preserve its required notices when distributing it.
 
