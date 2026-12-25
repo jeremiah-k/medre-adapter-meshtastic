@@ -328,6 +328,9 @@ class MeshtasticAdapter(AdapterContract):
         ] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._drain_task: asyncio.Task[Any] | None = None
+        # A raw worker future can outlive both the previous session and loop.
+        self._retirement: concurrent.futures.Future[None] | None = None
+        self._starting = False
         # Bounded reader-thread staging: slots held by staged-but-unfinished
         # inbound publications. Installed at construction and replaced by
         # every start(); see _IngressStagingReservations for the
@@ -427,6 +430,9 @@ class MeshtasticAdapter(AdapterContract):
         if self._started:
             return
 
+        if self._session is not None:
+            raise RuntimeError("Meshtastic adapter lifecycle transition in progress")
+
         # A stop() closed the previous correlation registry; this start
         # installs a fresh one so the restart correlates again.
         self._send_correlation = self._new_send_correlation()
@@ -468,6 +474,7 @@ class MeshtasticAdapter(AdapterContract):
             adapter_id=self.adapter_id,
             platform=self.platform,
             logger=ctx.logger if ctx.logger else None,
+            previous_retirement=self._retirement,
             on_health_change=lambda: self._report_native_health(health_epoch),
             on_initial_connection=lambda: self._arm_startup_backlog(health_epoch),
             on_connection_ready=lambda generation, initial: (
@@ -477,6 +484,7 @@ class MeshtasticAdapter(AdapterContract):
             ),
         )
         self._session = session
+        self._retirement = None
 
         # Capture the owning session here and the generation in its receive
         # callback, not after dispatch has crossed the session lock.
@@ -485,31 +493,28 @@ class MeshtasticAdapter(AdapterContract):
                 packet, source_session=session, source_generation=generation
             )
 
+        self._starting = True
         try:
             await session.start(generation_callback=on_packet)
-        except asyncio.CancelledError:
-            # Clear adapter-owned fields synchronously — no await.
-            self._session = None
-            self.ctx = None
-            self._start_time = None
-            self._adapter_start_epoch = None
-            self._startup_drain_deadline_monotonic = None
-            self._reconnect_bootstrap = None
-            raise
-        except Exception:
-            # Best-effort cleanup of partially-started session.
+        except BaseException as exc:
+            # Cancellation has already fenced native work synchronously. Other
+            # failures may still need cleanup of a partially started session.
             try:
-                if self._session is not None:
-                    await self._session.stop(timeout=5.0)
+                if isinstance(exc, Exception):
+                    await session.stop(timeout=5.0)
             except Exception:
-                pass
-            self._session = None
-            self.ctx = None
-            self._start_time = None
-            self._adapter_start_epoch = None
-            self._startup_drain_deadline_monotonic = None
-            self._reconnect_bootstrap = None
+                ctx.logger.warning("Failed to clean up partial startup", exc_info=True)
+            finally:
+                self._retirement = session.retirement
+                self._session = None
+                self.ctx = None
+                self._start_time = None
+                self._adapter_start_epoch = None
+                self._startup_drain_deadline_monotonic = None
+                self._reconnect_bootstrap = None
             raise
+        finally:
+            self._starting = False
 
         self._loop = asyncio.get_running_loop()
         self._drain_task = asyncio.create_task(self._process_queue())
@@ -541,7 +546,16 @@ class MeshtasticAdapter(AdapterContract):
             Maximum seconds to wait for a clean shutdown.
         """
         if not self._started:
+            if self._starting and self._session is not None:
+                # The startup owner clears adapter state and carries retirement.
+                await self._session.stop(timeout=timeout)
             return
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+
+        def remaining() -> float:
+            return max(0.0, deadline - loop.time())
 
         # Gate new inbound scheduling *before* draining.  The SDK reader
         # thread may still call _on_packet during teardown; this flag
@@ -558,26 +572,24 @@ class MeshtasticAdapter(AdapterContract):
         for guarded in tuple(self._guarded_sends):
             guarded.fail("adapter stopped before guarded queue handoff completed")
 
-        # Cancel the queue drain background task.
-        if self._drain_task is not None:
-            self._drain_task.cancel()
+        try:
+            if self._drain_task is not None:
+                drain, self._drain_task = self._drain_task, None
+                drain.cancel()
+                drain.add_done_callback(self._observe_detached_task)
+                await asyncio.wait((drain,), timeout=remaining())
+            await self._drain_background_tasks(remaining())
+        finally:
+            # Cancellation while draining must not leave the old radio running.
+            session = self._session
             try:
-                await asyncio.wait_for(self._drain_task, timeout=timeout)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
-            self._drain_task = None
-
-        # Cancel all tracked background tasks and drain inbound futures.
-        await self._drain_background_tasks(timeout)
-
-        # Delegate stop to session
-        if self._session is not None:
-            await self._session.stop(timeout=timeout)
-
-        self._session = None
-        # Retained native ids never correlate across a stop: delayed
-        # results after shutdown are counted and dropped, never guessed.
-        self._send_correlation.clear()
+                if session is not None:
+                    await session.stop(timeout=remaining())
+            finally:
+                if session is not None:
+                    self._retirement = session.retirement
+                self._session = None
+                self._send_correlation.clear()
         if self.ctx is not None:
             self.ctx.logger.info("MeshtasticAdapter %s stopped", self.adapter_id)
 
@@ -1707,6 +1719,9 @@ class MeshtasticAdapter(AdapterContract):
                 "stale_receive_callbacks": session_diag.stale_receive_callbacks,
                 "stale_disconnect_callbacks": session_diag.stale_disconnect_callbacks,
                 "last_error": session_diag.last_error,
+                "last_connect_attempt_duration_ms": (
+                    session_diag.last_connect_attempt_duration_ms
+                ),
             }
         else:
             result["session"] = {
@@ -1729,6 +1744,7 @@ class MeshtasticAdapter(AdapterContract):
                 "stale_receive_callbacks": 0,
                 "stale_disconnect_callbacks": 0,
                 "last_error": None,
+                "last_connect_attempt_duration_ms": None,
             }
 
         return result
@@ -1850,9 +1866,10 @@ class MeshtasticAdapter(AdapterContract):
         Parameters
         ----------
         timeout:
-            Maximum seconds to wait for tasks to finish in each phase
-            (initial drain and post-cancel drain).
+            Total seconds for initial drain and post-cancel cleanup.
         """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         # --- Drain inbound futures (run_coroutine_threadsafe) ---
         # Cancel any that haven't started; suppress results from the rest.
         # Only a submission known not to have entered publication supplies
@@ -1880,7 +1897,7 @@ class MeshtasticAdapter(AdapterContract):
         if self._background_tasks:
             _done, _pending = await asyncio.wait(
                 self._background_tasks,
-                timeout=timeout,
+                timeout=max(0.0, deadline - loop.time()),
             )
 
             # Retrieve and log exceptions from completed tasks.
@@ -1905,7 +1922,7 @@ class MeshtasticAdapter(AdapterContract):
                 # Await cancelled tasks to collect CancelledError.
                 done_after_cancel, still_pending = await asyncio.wait(
                     _pending,
-                    timeout=timeout,
+                    timeout=max(0.0, deadline - loop.time()),
                 )
                 for task in done_after_cancel:
                     if task.cancelled():

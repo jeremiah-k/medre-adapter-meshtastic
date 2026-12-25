@@ -14,6 +14,11 @@ start, and routes involving this instance remain eligible. Invalid configuration
 missing native dependencies (including an absent WebSocket transport
 module), and initial callback setup errors remain startup failures.
 
+If the native client disconnects before subscription, including while
+receive-readiness hooks run, the session MUST retire it and enter degraded
+recovery. A client already known to be dead MUST NOT arm those hooks. A
+hook or subscription failure is not itself evidence of a disconnect.
+
 Active admin-channel liveness probing applies only to `connection_type: tcp`,
 where socket keepalive cannot reliably detect half-open peers on operational
 timescales. WebSocket sessions rely on the client library's own ping/pong
@@ -40,10 +45,43 @@ A client completing after its async owner is cancelled MUST be closed instead
 of adopted, and late constructor errors MUST be consumed. Stopping before the
 recovery supervisor first runs MUST retain the same cleanup guarantee.
 
+Recovery MUST NOT launch a new construction while a previous attempt's native
+worker or queued disposal is still unresolved. Until that retirement barrier
+settles, the loop holds — no constructor, no queued retry, no attempt
+increment — and reports the hold with a throttled warning. Client closes run
+off the event loop on the session's dedicated single-worker lifecycle worker;
+the lifecycle executor is fenced before shutdown releases it without waiting,
+so queued disposals keep running.
+The same barrier MUST survive a stopped, failed, or cancelled start.
+Restart may return degraded while waiting; neither the restart nor its
+supervisor may bypass a still-running native operation. Waiting for an old
+session's retirement MUST NOT consume a new construction watchdog.
+
 Python cancellation cannot forcibly terminate a blocking SDK thread. The native
 SDK phase limits bound ordinary attempts; a malfunctioning dependency that
 ignores them can delay executor or process teardown. The startup deadline is an
 async wait budget, not a guarantee that every native phase has terminated.
+
+## Construction watchdog
+
+Every native construction attempt — the initial connection and every retry —
+runs inside an intrinsically timed watchdog,
+`connect_attempt_timeout_seconds`. The deadline is created once per attempt at
+its actual launch; the startup observation window (bounded by
+`sync_timeout_ms`) observes the attempt without cancelling it, so expiry of
+either bound MUST NOT duplicate construction. The watchdog default is
+`max(60, sync_timeout_ms / 1000 + 20)` seconds; an explicit value must be
+finite and greater than the sync budget. Only the watchdog's own expiry is
+translated (into a retryable failure); external cancellation, SDK exceptions,
+and fatal configuration or missing-dependency errors keep their identities.
+
+An abandoned attempt MUST have its late client closed
+on the lifecycle worker when abandonment precedes publication, or by exactly
+one queued off-loop disposal when a result was already published; the two
+outcomes are decided atomically. Session shutdown waits — within one absolute
+budget shared by every teardown stage — for actual native completion and any
+queued disposal, reports unresolved retirement, and then bounds adapter
+shutdown, not process exit.
 
 ## Health and delivery
 
@@ -51,6 +89,17 @@ Health MUST report degraded while disconnected and healthy after the connection
 is restored, subject to existing queue-pressure diagnostics. Recovery MUST NOT
 turn a queued or failed delivery into confirmed RF receipt. Core retry and native
 handoff evidence retain their existing meanings and limits.
+
+When the ordinary bounded send retry path exhausts its attempts and the last
+error classifies as a native connection loss — `ConnectionError`/`OSError`
+(including `TimeoutError`) or the BLE client's own `BLEError` with kind
+`WRITE_ERROR`, directly or as the cause of a transient `MeshtasticSendError`
+— with the last attempt's client and generation still current on a started,
+real-transport session that is neither stopping nor already recovering, the
+session schedules its reconnect recovery directly. Permanent failures,
+generic errors, guarded-send cancellation and staleness, fake mode, and
+post-stop exhaustion MUST NOT schedule recovery this way. A real-transport
+session without a client MUST NOT report a send success.
 
 ## Native construction during interpreter shutdown
 
@@ -77,16 +126,45 @@ terminate a thread.
 
 ## Recovery cadence and native diagnostics
 
-The default reconnect delay MUST start at ten seconds and grow exponentially to
-300 seconds, matching the long-outage recovery cadence used by MMRelay. Existing
-`reconnect_backoff_initial_seconds` and `reconnect_backoff_max_seconds` settings
-remain operator-controlled. Jitter MUST remain between the configured initial
-value and cap. Recovery MUST continue until connected or stopped.
+The first delay after transport loss is the jittered
+`reconnect_backoff_initial_seconds` (default 10 seconds), floored at its
+configured value. TCP, serial, and WebSocket retain exponential backoff to
+`reconnect_backoff_max_seconds` (default 300 seconds).
+
+BLE recovery follows MMRelay's two-stage pattern. After the first delay,
+fast inner retries wait 2, 4, 8, 16, 32, then 60 seconds, capped at
+`min(60, reconnect_backoff_max_seconds)`. The configured initial delay
+is not a floor for these inner retries. Jitter
+stays at ±25% of the base delay (the 2-second step spans 1.5–2.5 seconds),
+every delay clamps to its applicable ceiling, and the exponent is bounded
+before it is computed. Recovery MUST continue until connected or stopped.
+
+After six consecutive BLE retry watchdog expiries, one delay is taken from
+the advancing outer curve — the initial value doubling to the configured
+ceiling. The next inner retry starts again at two seconds. The retry counter
+does not reset at rollover. mtjk's configuration-phase timeout
+surfaces as `MeshInterfaceError`, not `TimeoutError`, so only the session's
+own watchdog expiry counts as a true timeout; any non-timeout failure resets
+the consecutive count. Consecutive attempts reset on success; the cumulative
+attempt count is retained. Retained startup attempts that are adopted do not
+count as launched retries. Reconnect warnings name the stage of the delay
+they announce (`initial-backoff`, `fast-retry`, `outer-rollover`, or
+`backoff` for later non-BLE delays), and
+attempt success/failure lines include the attempt's construction duration.
+
+Diagnostics add `last_connect_attempt_duration_ms`: one launch→terminal
+construction duration per attempt, recorded once, excluding backoff and
+close time. The startup observation window expiring is not a completed
+attempt.
 
 The adapter MUST retain its actionable reconnect warnings. Its declared SDK
 logging defaults suppress duplicate warning-level BLE connection tracebacks;
-ERROR records remain visible. Explicit `logging.overrides` for `meshtastic.ble`
-or `meshtastic.ble_interface` MUST take precedence, allowing DEBUG diagnostics.
+ERROR records remain visible. Explicit `logging.overrides` for
+`meshtastic.ble`, `meshtastic.ble_interface`, or `bleak` MUST take
+precedence, allowing DEBUG diagnostics; the adapter pins the two
+`meshtastic` BLE loggers to ERROR, so a parent `meshtastic: DEBUG` alone
+does not expose them. DEBUG output can expose Bluetooth addresses, GATT
+traffic, and packet payloads, and is meant to be removed after debugging.
 This log policy MUST NOT convert an unavailable host controller into a permanent
 adapter failure or change Bluetooth power or pairing state.
 
