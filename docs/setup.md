@@ -250,50 +250,89 @@ connection wait and the native SDK connection/configuration phases: MEDRE
 waits up to that budget, then reports the instance degraded while its owned
 attempt and lifetime recovery continue in the background.
 
-Recovery retains one connection attempt at a time and retries with capped
-exponential backoff — `reconnect_backoff_initial_seconds` (default `10`)
-growing to `reconnect_backoff_max_seconds` (default `300`) — until the radio
-returns or MEDRE stops; attempts have no finite count ceiling. Use `medre
-diagnostics --refresh-health` to inspect the live connection state. Invalid
+The first retry waits `reconnect_backoff_initial_seconds` (default `10`).
+TCP, serial, and WebSocket double that delay on each failure, up to
+`reconnect_backoff_max_seconds` (default `300`). BLE instead retries after
+2, 4, 8, 16, 32, then 60 seconds, subject to the same configured maximum.
+After six consecutive BLE retry watchdog expiries, the next delay follows
+the doubling schedule, then fast retries restart at 2 seconds. Delays
+include up to 25% jitter within their limits.
+
+`connect_attempt_timeout_seconds` bounds the wait for one native connection,
+including configuration. It defaults to the larger of 60 seconds or the
+sync budget plus 20 seconds. If set, it must exceed `sync_timeout_ms / 1000`.
+Expiry requests cancellation. If the SDK ignores it, MEDRE stays degraded
+and waits for the old call and cleanup to finish before dialing again, even
+after an adapter restart. A stuck call can also delay process exit.
+
+Recovery continues until the radio returns or MEDRE stops. Invalid
 configuration and missing dependencies still fail startup. See
 [offline startup and recovery](../README.md#offline-startup-and-recovery) in
 the README and the
 [connection lifecycle contract](spec/connection-lifecycle.md) for ownership
 and shutdown limits.
 
+### Debugging BLE connections
+
+If a BLE radio will not connect, enable the SDK's own BLE diagnostics
+temporarily with logging overrides in your MEDRE configuration:
+
+```yaml
+logging:
+  overrides:
+    meshtastic.ble: DEBUG
+    meshtastic.ble_interface: DEBUG
+    bleak: DEBUG
+```
+
+The adapter pins `meshtastic.ble` and `meshtastic.ble_interface` to ERROR by
+default, so a parent `meshtastic: DEBUG` alone does not expose them; the
+dotted overrides above do. DEBUG output can include Bluetooth addresses,
+GATT traffic, and packet payloads — remove the overrides again after
+debugging. The adapter's own reconnect and watchdog warnings stay visible at
+the normal level; see the
+[connection lifecycle contract](spec/connection-lifecycle.md) for what it
+logs itself.
+
+Check for `meshtastic.ble` and `bleak.backends` DEBUG records during a
+connection attempt. Reconnect logs show the retry delay and construction
+time separately. Do not run `medre diagnostics --refresh-health` alongside
+a live bridge: it starts another runtime that can compete for the radio.
+
 ## Options
 
-| Key                                 | Default    | What it changes                                                                                       | When to touch it                                       |
-| ----------------------------------- | ---------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `port`                              | SDK (4403) | TCP port of the node API                                                                              | Non-default node port                                  |
-| `serial_port`                       | unset      | Serial device path (required for `serial`)                                                            | Serial connections                                     |
-| `ble_address`                       | unset      | BLE MAC address (required for `ble`)                                                                  | BLE connections                                        |
-| `websocket_url`                     | unset      | WebSocket endpoint URL (`ws://` or `wss://`; required for `websocket`)                                | WebSocket connections                                  |
-| `websocket_ca`                      | unset      | Optional custom CA bundle path for `wss://` WebSocket connections                                     | Custom TLS CA for `wss://` endpoints                   |
-| `default_channel`                   | `0`        | Channel used for outbound channel messages                                                            | Routing on a non-zero channel                          |
-| `channel_mapping`                   | empty      | Display-label map of channel index to channel name                                                    | Naming channels in attribution and diagnostics         |
-| `outbound_mode`                     | `enabled`  | `listen_only` suppresses all outbound sends before RF transmission                                    | Receive-only monitoring                                |
-| `max_text_bytes`                    | `227`      | UTF-8 byte budget for rendered radio text                                                             | Longer payloads on LoRa                                |
-| `max_text_parts`                    | `1`        | Explicit long-message opt-in from 2 through 128; `1` keeps single-packet clipping                     | Multi-part delivery on capable links                   |
-| `message_delay_seconds`             | `2.2`      | Minimum spacing between outbound messages                                                             | Congested channels                                     |
-| `chat_portnums`                     | empty      | Portnums promoted to relay (non-direct messages only)                                                 | Relaying custom/app portnums alongside text            |
-| `disabled_portnums`                 | empty      | Portnum blacklist; always wins over `chat_portnums`                                                   | Excluding a noisy or sensitive portnum                 |
-| `detection_sensor_relay`            | `false`    | Master switch promoting detection-sensor packets when their portnum is also listed in `chat_portnums` | Relaying sensor alerts                                 |
-| `encrypted_action`                  | `drop`     | `drop` discards encrypted packets; `deferred` counts them without admitting                           | Auditing encrypted traffic on a channel                |
-| `tcp_liveness_interval_seconds`     | `60.0`     | Seconds between TCP round-trip liveness probes; `0` disables                                          | Long-running TCP bridges keep the default              |
-| `tcp_liveness_timeout_seconds`      | `30.0`     | Bound for each liveness probe                                                                         | Slow nodes                                             |
-| `reconnect_backoff_initial_seconds` | `10.0`     | First session-level reconnect delay after a started adapter loses transport                           | Faster recovery on reliable links                      |
-| `reconnect_backoff_max_seconds`     | `300.0`    | Cap for session-level reconnect delays; attempts never stop on a count                                | Slower retry cadence on quiet meshes                   |
-| `startup_packet_drain_seconds`      | `15.0`     | Startup drain for relay-classified backlog; `0` disables                                              | Radios that replay queued packets on connect           |
-| `startup_backlog_suppress_seconds`  | `5.0`      | Post-reconnect stale-`rxTime` tolerance; `0` disables the timestamp cutoff                            | Clock-synchronized radios or deliberate replay testing |
-| `sync_timeout_ms`                   | `30000`    | Initial connection wait and native SDK phase budget                                                   | Slow radios or long firmware restarts                  |
-| `queue_send_max_attempts`           | `3`        | Send attempts per queued item before exhaustion                                                       | Lossy local links                                      |
-| `queue_max_size`                    | `1024`     | Adapter-local outbound queue capacity                                                                 | Bursty outbound traffic                                |
-| `queue_warning_threshold_pct`       | `75.0`     | Utilization entering advisory `warning` pressure                                                      | Tuning queue alerts                                    |
-| `queue_critical_threshold_pct`      | `90.0`     | Utilization degrading adapter health                                                                  | Tuning queue alerts                                    |
-| `max_pending_ingress_callbacks`     | `100`      | Bound on inbound packets staged toward admission from the SDK reader thread                           | Sustained ingress bursts; default is provisional       |
-| `origin_label`                      | empty      | Prefix identifying this origin on the other side                                                      | Labeling in mixed bridges                              |
-| `relay_prefix`                      | unset      | Custom rendering template for relayed text                                                            | Custom presentation                                    |
+| Key                                 | Default    | What it changes                                                                                       | When to touch it                                        |
+| ----------------------------------- | ---------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `port`                              | SDK (4403) | TCP port of the node API                                                                              | Non-default node port                                   |
+| `serial_port`                       | unset      | Serial device path (required for `serial`)                                                            | Serial connections                                      |
+| `ble_address`                       | unset      | BLE MAC address (required for `ble`)                                                                  | BLE connections                                         |
+| `websocket_url`                     | unset      | WebSocket endpoint URL (`ws://` or `wss://`; required for `websocket`)                                | WebSocket connections                                   |
+| `websocket_ca`                      | unset      | Optional custom CA bundle path for `wss://` WebSocket connections                                     | Custom TLS CA for `wss://` endpoints                    |
+| `default_channel`                   | `0`        | Channel used for outbound channel messages                                                            | Routing on a non-zero channel                           |
+| `channel_mapping`                   | empty      | Display-label map of channel index to channel name                                                    | Naming channels in attribution and diagnostics          |
+| `outbound_mode`                     | `enabled`  | `listen_only` suppresses all outbound sends before RF transmission                                    | Receive-only monitoring                                 |
+| `max_text_bytes`                    | `227`      | UTF-8 byte budget for rendered radio text                                                             | Longer payloads on LoRa                                 |
+| `max_text_parts`                    | `1`        | Explicit long-message opt-in from 2 through 128; `1` keeps single-packet clipping                     | Multi-part delivery on capable links                    |
+| `message_delay_seconds`             | `2.2`      | Minimum spacing between outbound messages                                                             | Congested channels                                      |
+| `chat_portnums`                     | empty      | Portnums promoted to relay (non-direct messages only)                                                 | Relaying custom/app portnums alongside text             |
+| `disabled_portnums`                 | empty      | Portnum blacklist; always wins over `chat_portnums`                                                   | Excluding a noisy or sensitive portnum                  |
+| `detection_sensor_relay`            | `false`    | Master switch promoting detection-sensor packets when their portnum is also listed in `chat_portnums` | Relaying sensor alerts                                  |
+| `encrypted_action`                  | `drop`     | `drop` discards encrypted packets; `deferred` counts them without admitting                           | Auditing encrypted traffic on a channel                 |
+| `tcp_liveness_interval_seconds`     | `60.0`     | Seconds between TCP round-trip liveness probes; `0` disables                                          | Long-running TCP bridges keep the default               |
+| `tcp_liveness_timeout_seconds`      | `30.0`     | Bound for each liveness probe                                                                         | Slow nodes                                              |
+| `reconnect_backoff_initial_seconds` | `10.0`     | First session-level reconnect delay after a started adapter loses transport                           | Faster recovery on reliable links                       |
+| `reconnect_backoff_max_seconds`     | `300.0`    | Maximum retry delay; fast BLE retries also cap at 60 seconds                                          | Limit the longest pause between retries                 |
+| `startup_packet_drain_seconds`      | `15.0`     | Startup drain for relay-classified backlog; `0` disables                                              | Radios that replay queued packets on connect            |
+| `startup_backlog_suppress_seconds`  | `5.0`      | Post-reconnect stale-`rxTime` tolerance; `0` disables the timestamp cutoff                            | Clock-synchronized radios or deliberate replay testing  |
+| `sync_timeout_ms`                   | `30000`    | Initial connection wait and native SDK phase budget                                                   | Slow radios or long firmware restarts                   |
+| `connect_attempt_timeout_seconds`   | unset      | Watchdog for one native construction attempt; default `max(60, sync budget + 20)` when unset          | Radios whose constructors ignore the SDK phase timeouts |
+| `queue_send_max_attempts`           | `3`        | Send attempts per queued item before exhaustion                                                       | Lossy local links                                       |
+| `queue_max_size`                    | `1024`     | Adapter-local outbound queue capacity                                                                 | Bursty outbound traffic                                 |
+| `queue_warning_threshold_pct`       | `75.0`     | Utilization entering advisory `warning` pressure                                                      | Tuning queue alerts                                     |
+| `queue_critical_threshold_pct`      | `90.0`     | Utilization degrading adapter health                                                                  | Tuning queue alerts                                     |
+| `max_pending_ingress_callbacks`     | `100`      | Bound on inbound packets staged toward admission from the SDK reader thread                           | Sustained ingress bursts; default is provisional        |
+| `origin_label`                      | empty      | Prefix identifying this origin on the other side                                                      | Labeling in mixed bridges                               |
+| `relay_prefix`                      | unset      | Custom rendering template for relayed text                                                            | Custom presentation                                     |
 
 With `relay_prefix` unset (the default), outbound text composes source-aware
 attribution: known foreign platforms render as

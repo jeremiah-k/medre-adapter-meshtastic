@@ -316,11 +316,12 @@ async def test_late_constructor_failure_is_retrieved_after_shutdown(monkeypatch)
     loop.set_exception_handler(lambda _loop, context: errors.append(context))
     try:
         await session.start()
-        await session.stop()
+        await session.stop(timeout=0.05)
         release.set()
-        # Executor drain establishes native completion, and a loop barrier lets
-        # the worker's disposal callback consume the completed failure.
-        await loop.shutdown_default_executor()
+        # The session's own retirement signal establishes native completion:
+        # awaiting it lets the worker's completion callback consume the
+        # completed failure without any default-executor drain guesswork.
+        assert await wait_until(lambda: session.retirement is None, timeout=2)
         barrier = loop.create_future()
         loop.call_soon(barrier.set_result, None)
         await barrier
@@ -348,7 +349,7 @@ async def test_cancel_at_completed_startup_closes_unadopted_result(monkeypatch):
     starting = asyncio.create_task(session.start())
     with pytest.raises(asyncio.CancelledError):
         await starting
-    assert closed.is_set()
+    assert await wait_until(closed.is_set, timeout=1)
     assert session.client is None
     await session.stop()
 
@@ -405,10 +406,8 @@ async def test_missing_transport_dependency_remains_a_startup_failure(monkeypatc
     await session.stop()
 
 
-async def test_loop_shutdown_cancellation_does_not_orphan_late_native_client(
-    monkeypatch,
-):
-    """Cancelling asyncio's executor wrapper cannot bypass native-thread disposal."""
+def test_loop_shutdown_cancellation_does_not_orphan_late_native_client(monkeypatch):
+    """The native thread owns a late client even after its loop has closed."""
     release, closed = threading.Event(), threading.Event()
     built_by, closed_by = [], []
 
@@ -417,37 +416,30 @@ async def test_loop_shutdown_cancellation_does_not_orphan_late_native_client(
         closed.set()
 
     native = client(close)
-    workers = []
-    original = asyncio.to_thread
-
-    async def tracked_thread(function, *args, **kwargs):
-        workers.append(asyncio.current_task())
-        return await original(function, *args, **kwargs)
 
     def connect(_, *, cancel_event=None):
         built_by.append(threading.get_ident())
         assert release.wait(3)
         return native
 
-    monkeypatch.setattr(asyncio, "to_thread", tracked_thread)
     session = offline_session(monkeypatch, connect)
-    try:
+
+    async def start_only():
         await session.start()
-        await session.stop(timeout=0.2)
-        assert workers and not workers[0].done()
-        # asyncio.run cancels all remaining tasks before draining its executor.
-        workers[0].cancel()
-        await asyncio.gather(workers[0], return_exceptions=True)
+        assert session.reconnecting
+
+    try:
+        asyncio.run(start_only())
+        assert not closed.is_set()
+    finally:
         release.set()
-        assert await wait_until(
-            closed.is_set, timeout=1
-        ), "Native client escaped disposal after executor-wrapper cancellation"
+    try:
+        assert closed.wait(1)
         assert closed_by == built_by
         assert len(closed_by) == 1 and closed_by[0] != threading.get_ident()
         assert not session.connected and session.client is None
     finally:
-        release.set()
-        await session.stop()
+        session._lifecycle.shutdown()
 
 
 async def test_failed_disposal_of_abandoned_native_client_is_operator_visible(

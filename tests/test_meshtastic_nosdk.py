@@ -447,6 +447,7 @@ class TestMeshtasticDiagnostics:
                 "stale_receive_callbacks",
                 "stale_disconnect_callbacks",
                 "last_error",
+                "last_connect_attempt_duration_ms",
             }
             actual_keys = set(session.keys())
             assert expected_keys == actual_keys, (

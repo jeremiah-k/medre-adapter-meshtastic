@@ -12,6 +12,7 @@ The session owns raw transport; the adapter owns semantic conversion.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
 import logging
 import math
@@ -29,6 +30,7 @@ from medre.adapters.meshtastic.errors import (
     MeshtasticConnectionError,
     MeshtasticSendError,
 )
+from medre.adapters.meshtastic.lifecycle import NativeLifecycle, accepts_keyword
 from medre.adapters.meshtastic.startup_info import LoRaRadioFacts
 from medre.config.adapters.meshtastic import (
     MeshtasticConfig,
@@ -40,6 +42,18 @@ _logger = logging.getLogger(__name__)
 
 # Exponential reconnect jitter.  Backoff base/cap are adapter configuration.
 _BACKOFF_JITTER_FRACTION: float = 0.25
+
+# Two-stage BLE reconnect cadence.  The first delay after a loss
+# is the jittered configured initial value; later retries use fast inner
+# delays that cap at min(60, configured cap).  Six consecutive true
+# construction-watchdog timeouts hand one delay to the advancing outer stage.
+_INNER_RETRY_BASE_SECONDS: float = 2.0
+_INNER_RETRY_MAX_SECONDS: float = 60.0
+_CONNECT_ATTEMPT_TIMEOUTS_PER_OUTER_ADVANCE: int = 6
+
+# Retirement barrier waits use the per-attempt watchdog as their bound, and
+# repeated unresolved-retirement warnings are throttled to one per interval.
+_RETIREMENT_WARNING_THROTTLE_SECONDS: float = 60.0
 
 # Delay before the first TCP liveness probe after startup.  This is deliberately
 # internal: operators configure the steady-state interval/timeout, while MEDRE
@@ -285,6 +299,44 @@ def _normalize_emoji_flag(emoji: object) -> int | None:
     )
 
 
+class _ConnectAttemptTimeout(MeshtasticConnectionError):
+    """The intrinsically timed construction watchdog expired for one attempt.
+
+    A private subclass of the retryable connection error: only the watchdog's
+    own expiry is translated into this type, so external cancellation, SDK
+    exceptions, and fatal configuration/import errors keep their identities.
+    """
+
+
+class _ClientDiedBeforeInstall(MeshtasticConnectionError):
+    """The constructed client's native connection died before activation.
+
+    Distinguishes a transport outage at installation time from fatal callback
+    setup failures: the former enters degraded recovery, the latter fails
+    startup.
+    """
+
+
+def _classify_connection_loss(exc: Exception, *, ble_client: Any) -> str | None:
+    """Only transport exceptions, not a queue/validation error's nested cause."""
+    if isinstance(exc, MeshtasticSendError) and exc.transient:
+        cause = exc.__cause__
+        if isinstance(cause, Exception):
+            exc = cause
+    if isinstance(exc, OSError):  # Includes ConnectionError and TimeoutError.
+        return f"{type(exc).__name__}: {exc}"
+    # The SDK is optional. Its active BLE client exposes the actual error
+    # type, so unrelated exceptions with the same `kind` cannot trigger a dial.
+    ble_error = getattr(ble_client, "BLEError", None)
+    if (
+        isinstance(ble_error, type)
+        and isinstance(exc, ble_error)
+        and getattr(exc, "kind", None) == "write_error"
+    ):
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 @dataclass(frozen=True)
 class MeshtasticSessionDiagnostics:
     """Read-only snapshot of session operational state.
@@ -312,6 +364,7 @@ class MeshtasticSessionDiagnostics:
     last_liveness_probe_time: float | None = None
     last_liveness_success_time: float | None = None
     last_liveness_error: str | None = None
+    last_connect_attempt_duration_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,6 +463,10 @@ class MeshtasticSession:
         "_last_liveness_success_time",
         "_last_liveness_error",
         "_last_error",
+        # Lifecycle worker / attempt state
+        "_lifecycle",
+        "_retirement_warned_at",
+        "_last_connect_attempt_duration_ms",
     )
 
     def __init__(
@@ -422,6 +479,7 @@ class MeshtasticSession:
         on_health_change: Callable[[], None] | None = None,
         on_initial_connection: Callable[[], None] | None = None,
         on_connection_ready: Callable[[int, bool], None] | None = None,
+        previous_retirement: concurrent.futures.Future[None] | None = None,
     ) -> None:
         self._config = config
         self._adapter_id = adapter_id
@@ -467,6 +525,10 @@ class MeshtasticSession:
         self._last_liveness_success_time: float | None = None
         self._last_liveness_error: str | None = None
         self._last_error: str | None = None
+        # Lifecycle worker / attempt state
+        self._lifecycle = NativeLifecycle(adapter_id, self._logger, previous_retirement)
+        self._retirement_warned_at: float = float("-inf")
+        self._last_connect_attempt_duration_ms: float | None = None
 
     def _notify_health_change(self) -> None:
         """Signal settled native state on the owned loop; observer failures are isolated."""
@@ -541,6 +603,15 @@ class MeshtasticSession:
             if callback is not None:
                 callback()
 
+    def _require_connected_for_install(self, client: Any) -> None:
+        # mtjk clears isConnected before queuing its one lost notification.
+        # A later subscription cannot recover a client that has already died.
+        if not self._native_connected(client):
+            raise _ClientDiedBeforeInstall(
+                f"{self._config.connection_type} client disconnected "
+                "before callback subscription"
+            )
+
     def _install_client(self, client: Any) -> None:
         """Install a client with the per-connection policy already armed.
 
@@ -555,22 +626,13 @@ class MeshtasticSession:
         # client can run.
         with self._client_state_lock:
             self._activate_client(client)
+            self._require_connected_for_install(client)
             callback = self._connection_ready_callback
             if callback is not None:
                 callback(self._connection_generation, not self._initial_receive_ready)
             self._prepare_initial_ingress()
-        # A client that died between construction and installation has already
-        # spent its single per-connection lost notification, so subscribing now
-        # cannot recover it. mtjk clears isConnected before queuing that
-        # notification, so a cleared event here proves the death happened.
-        # Fail the attempt instead of holding a dead client as healthy: TCP
-        # has the liveness probe as a backstop, but serial, BLE, and WebSocket
-        # sessions have none.
-        if not self._native_connected(client):
-            raise MeshtasticConnectionError(
-                f"{self._config.connection_type} client disconnected "
-                "before callback subscription"
-            )
+        # A disconnect can also land while the readiness hooks are running.
+        self._require_connected_for_install(client)
         self._subscribe_callbacks()
         self._refresh_node_id()
         self._initial_receive_ready = True
@@ -777,6 +839,8 @@ class MeshtasticSession:
         self._last_liveness_error = None
         self._stale_receive_callbacks = 0
         self._stale_disconnect_callbacks = 0
+        self._last_connect_attempt_duration_ms = None
+        self._retirement_warned_at = float("-inf")
         self._message_callback = message_callback
         self._generation_callback = generation_callback
         self._loop = asyncio.get_running_loop()
@@ -801,66 +865,79 @@ class MeshtasticSession:
             # Validation failures are operator errors, not offline transports.
             self._config.validate()
             pending = asyncio.create_task(
-                self._create_client_offloop(),
-                name=f"meshtastic-start:{self._adapter_id}",
+                self._initial_connect(), name=f"meshtastic-start:{self._adapter_id}"
             )
             self._startup_connect_task = pending
             try:
-                async with asyncio.timeout(self._config.sync_timeout_ms / 1000):
-                    # wait() retains ownership without cancelling the attempt.
-                    # Python 3.14 shield() logs late failures independently of
-                    # the recovery supervisor that retrieves them.
-                    await asyncio.wait((pending,))
+                # wait() does not cancel the task or convert its SDK TimeoutError
+                # into expiry of the independent startup observation window.
+                done, _ = await asyncio.wait(
+                    (pending,), timeout=self._config.sync_timeout_ms / 1000
+                )
+                if self._startup_connect_task is not pending or self._stop_requested:
+                    raise asyncio.CancelledError
+                if done:
                     client = pending.result()
-                self._startup_connect_task = None
-            except asyncio.CancelledError:
-                await self._cancel_startup_attempt(pending)
-                raise
-            except TimeoutError:
-                self._last_error = (
-                    "Initial connection did not complete within startup budget"
-                )
-                self._logger.warning(
-                    "MeshtasticSession %s initial connection exceeded %.1fs; "
-                    "continuing degraded with recovery active",
-                    self._adapter_id,
-                    self._config.sync_timeout_ms / 1000,
-                )
-                # Retain this attempt. Starting another constructor here would
-                # compete for the same radio while the SDK call is still live.
-                self._reconnecting = True
-                self._reconnect_task = asyncio.create_task(
-                    self._reconnect_loop(pending),
-                    name=f"meshtastic-reconnect:{self._adapter_id}",
-                )
-                client = None
-            except MeshtasticConnectionError as exc:
+                    self._startup_connect_task = None
+                else:
+                    self._last_error = (
+                        "Initial connection did not complete within startup budget"
+                    )
+                    self._logger.warning(
+                        "MeshtasticSession %s initial connection exceeded %.1fs; "
+                        "continuing degraded with recovery active",
+                        self._adapter_id,
+                        self._config.sync_timeout_ms / 1000,
+                    )
+                    with self._client_state_lock:
+                        self._reconnecting = True
+                        existing = self._reconnect_task
+                        if existing is None or existing.done():
+                            self._reconnect_task = asyncio.create_task(
+                                self._reconnect_loop(pending),
+                                name=f"meshtastic-reconnect:{self._adapter_id}",
+                            )
+                    client = None
+            except (MeshtasticConnectionError, TimeoutError) as exc:
                 self._startup_connect_task = None
                 self._last_error = str(exc)
                 self._logger.warning(
-                    "MeshtasticSession %s initial connection unavailable; "
-                    "continuing degraded with recovery active: %s",
+                    "MeshtasticSession %s initial connection unavailable after "
+                    "%.0f ms; continuing degraded with recovery active: %s",
                     self._adapter_id,
+                    self._last_connect_attempt_duration_ms or 0.0,
                     exc,
                 )
                 self._start_reconnect_task()
                 client = None
             except BaseException:
-                self._startup_connect_task = None
+                if self._startup_connect_task is pending:
+                    self._cancel_startup_attempt(pending)
+                    self._lifecycle.shutdown()
                 raise
 
             if client is not None:
                 try:
                     self._install_client(client)
-                except Exception:
-                    self._unsubscribe_callbacks()
-                    try:
-                        close_fn = getattr(self._client, "close", None)
-                        if close_fn is not None:
-                            close_fn()
-                    except Exception:
-                        pass
-                    self._invalidate_client()
+                except _ClientDiedBeforeInstall as exc:
+                    # The native connection died between construction and
+                    # activation. That is a transport outage, not a startup
+                    # defect: roll the attempt back and enter degraded recovery.
+                    self._rollback_installed_client()
+                    self._last_error = str(exc)
+                    self._logger.warning(
+                        "MeshtasticSession %s constructed client died before "
+                        "activation (connect %s ms); continuing degraded with "
+                        "recovery active: %s",
+                        self._adapter_id,
+                        self._duration_label(),
+                        exc,
+                    )
+                    self._start_reconnect_task()
+                    client = None
+                except BaseException:
+                    self._rollback_installed_client()
+                    self._lifecycle.shutdown()
                     raise
 
         self._started = True
@@ -874,69 +951,77 @@ class MeshtasticSession:
                 name=f"meshtastic-liveness:{self._adapter_id}",
             )
         self._logger.info(
-            "MeshtasticSession %s started (mode=%s)",
+            "MeshtasticSession %s started (mode=%s%s)",
             self._adapter_id,
             conn,
+            (
+                f", connect_ms={self._duration_label()}"
+                if self._last_connect_attempt_duration_ms is not None
+                else ""
+            ),
         )
 
     async def stop(self, timeout: float = 5.0) -> None:
         """Disconnect from the Meshtastic node.  Idempotent.
+
+        One absolute deadline bounds every teardown stage.  Native closes run
+        off-loop on the session's lifecycle worker without an adapter-imposed
+        close timeout; retirement (worker exit and disposal) is awaited within
+        the budget, and any unresolved work is reported and left to finish
+        without blocking shutdown.  A stuck close holds the retirement barrier
+        and blocks redial until the SDK call returns.  The budget bounds
+        adapter shutdown, not the close call or process exit.
 
         Parameters
         ----------
         timeout:
             Maximum seconds to wait for a clean shutdown.
         """
-        if not self._started and self._startup_connect_task is None:
-            return
-        pending_start = self._startup_connect_task
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
 
-        # Signal stop to prevent reconnect loops
+        def remaining() -> float:
+            return max(0.0, deadline - loop.time())
+
+        if not self._started and self._startup_connect_task is None:
+            # Failed installation can leave an off-loop close after startup
+            # ownership has cleared. Drain it once, without re-invalidating the
+            # client or granting repeated stops a fresh wait budget.
+            self._lifecycle.shutdown()
+            self._loop = None
+            if not self._stop_requested and self.retirement is not None:
+                self._stop_requested = True
+                if not await self._lifecycle.wait(remaining()):
+                    self._warn_unresolved_retirement(force=True)
+            return
+
+        # Transfer every native owner before the first suspension. Even if
+        # stop itself is cancelled, no unclaimed result or close is left for
+        # an already-fenced executor.
         self._stop_requested = True
         self._reconnecting = False
-        # Reset reconnect counter so diagnostics are truthful after stop.
         self._reconnect_attempts = 0
-
-        # Cancel liveness before reconnect/client teardown so a probe cannot
-        # race shutdown and schedule fresh recovery work.
-        if self._liveness_task is not None:
-            if not self._liveness_task.done():
-                self._liveness_task.cancel()
-                try:
-                    await asyncio.wait_for(self._liveness_task, timeout=timeout)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
-            self._liveness_task = None
-
-        # Cancel reconnect task if running
-        if self._reconnect_task is not None:
-            if not self._reconnect_task.done():
-                self._reconnect_task.cancel()
-                try:
-                    await asyncio.wait_for(self._reconnect_task, timeout=timeout)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
-            self._reconnect_task = None
-
-        # A supervisor cancelled before its first step never awaits its
-        # pending constructor. Retain independent ownership so this path still
-        # installs the late-result disposer and consumes any eventual failure.
-        if pending_start is not None:
-            await self._cancel_startup_attempt(pending_start)
-
-        self._unsubscribe_callbacks()
-
+        pending = self._startup_connect_task
+        retiring = []
+        for task in (self._liveness_task, self._reconnect_task):
+            if task is not None and not task.done():
+                task.cancel()
+                retiring.append(task)
+        self._liveness_task = self._reconnect_task = None
+        if pending is not None:
+            self._cancel_startup_attempt(pending)
+            retiring.append(pending)
         client = self._invalidate_client()
+        self._unsubscribe_callbacks()
         if client is not None:
-            try:
-                close_fn = getattr(client, "close", None)
-                if close_fn is not None:
-                    close_fn()
-            except Exception:
-                pass
-
+            self._lifecycle.dispose(client, "stopped session")
+        self._lifecycle.shutdown()
         self._started = False
         self._loop = None
+        if retiring:
+            await asyncio.wait(retiring, timeout=remaining())
+        if not await self._lifecycle.wait(remaining()):
+            self._warn_unresolved_retirement(force=True)
         self._logger.info("MeshtasticSession %s stopped", self._adapter_id)
 
     # -- Outbound send --------------------------------------------------------
@@ -1010,13 +1095,6 @@ class MeshtasticSession:
         between attempts is attributed exactly: the returned generation
         is the one that owned the client which accepted the send.
         """
-        if self._client is None:
-            # Fake mode — no real send
-            return NativeSendAttempt(
-                native=None,
-                connection_generation=self._connection_generation,
-            )
-
         text = str(packet_dict.get("text", ""))
         channel_index = packet_dict.get("channel_index", 0)
         reply_id = packet_dict.get("reply_id")
@@ -1026,6 +1104,16 @@ class MeshtasticSession:
         for attempt in range(1, _MAX_SEND_RETRIES + 1):
             with self._client_state_lock:
                 client, generation = self._client, self._connection_generation
+            if client is None:
+                if self._config.connection_type == "fake":
+                    return NativeSendAttempt(
+                        native=None, connection_generation=generation
+                    )
+                # The session can disconnect during pacing or between retries.
+                # Do not call a missing client or mark a structured send permanent.
+                raise MeshtasticSendError(
+                    "session has no connected client", transient=True
+                ) from last_exc
             try:
                 if reply_id is not None:
                     result = await self._send_structured(
@@ -1114,9 +1202,45 @@ class MeshtasticSession:
         # All retries exhausted
         self._permanent_delivery_failures += 1
         self._last_error = f"Send failed after {_MAX_SEND_RETRIES} attempts: {last_exc}"
+        self._notify_exhausted_connection_loss(last_exc, generation, client)
         raise MeshtasticSendError(
             f"Send failed after {_MAX_SEND_RETRIES} attempts: {last_exc}"
         ) from last_exc
+
+    def _notify_exhausted_connection_loss(
+        self,
+        last_exc: Exception | None,
+        last_generation: int | None,
+        last_client: Any,
+    ) -> None:
+        """Schedule recovery when exhausted retries end in a connection loss.
+
+        Notifies only when the last attempt's error classifies as a connection
+        loss and that attempt's client and generation are still current on a
+        started real-transport session that is neither stopping nor already
+        reconnecting.  Guarded sends, fake mode, and non-transport errors
+        never notify.
+        """
+        if last_exc is None or self._config.connection_type == "fake":
+            return
+        reason = _classify_connection_loss(
+            last_exc,
+            ble_client=last_client if self._config.connection_type == "ble" else None,
+        )
+        if reason is None:
+            return
+        with self._client_state_lock:
+            live = (
+                self._started
+                and not self._stop_requested
+                and not self._reconnecting
+                and self._client is not None
+                and self._client is last_client
+                and self._connection_generation == last_generation
+            )
+        if not live:
+            return
+        self.notify_connection_lost(expected_generation=last_generation, reason=reason)
 
     async def _send_guarded(
         self,
@@ -1334,6 +1458,7 @@ class MeshtasticSession:
             last_liveness_probe_time=self._last_liveness_probe_time,
             last_liveness_success_time=self._last_liveness_success_time,
             last_liveness_error=self._last_liveness_error,
+            last_connect_attempt_duration_ms=self._last_connect_attempt_duration_ms,
             last_packet_time=self._last_packet_time,
             node_id=self._node_id,
             channel_count=self._channel_count,
@@ -1366,15 +1491,9 @@ class MeshtasticSession:
 
         def cancellation_kwargs(factory: Callable[..., Any]) -> dict[str, Any]:
             """Opt in only when the SDK declares keyword-capable cancelEvent."""
-            if cancel_event is None:
-                return {}
-            try:
-                parameter = inspect.signature(factory).parameters.get("cancelEvent")
-            except (TypeError, ValueError):
-                return {}
-            if parameter is None or parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
-                return {}
-            return {"cancelEvent": cancel_event}
+            if cancel_event is not None and accepts_keyword(factory, "cancelEvent"):
+                return {"cancelEvent": cancel_event}
+            return {}
 
         try:
             conn = self._config.connection_type
@@ -1703,6 +1822,8 @@ class MeshtasticSession:
             if expected_generation is not None and expected_generation != generation:
                 self._stale_disconnect_callbacks += 1
                 return
+            if self._startup_connect_task is not None:
+                return
             if self._stop_requested or self._reconnecting:
                 return
             self._node_id = None
@@ -1746,7 +1867,9 @@ class MeshtasticSession:
             ):
                 self._stale_disconnect_callbacks += 1
                 return
-            if self._stop_requested or self._reconnecting:
+            if self._stop_requested or self._startup_connect_task is not None:
+                return
+            if self._reconnecting:
                 return
             if self._reconnect_task is not None and not self._reconnect_task.done():
                 return
@@ -1907,140 +2030,118 @@ class MeshtasticSession:
             else:
                 worker.add_done_callback(lambda _task: retire_response_handler())
 
-    async def _cancel_startup_attempt(self, pending: asyncio.Task[Any]) -> None:
-        """Cancel an attempt and retire a result completed before cancellation.
+    @property
+    def retirement(self) -> concurrent.futures.Future[None] | None:
+        """Last native operation still fencing this radio, even across restart."""
+        return self._lifecycle.retirement
 
-        An already-completed task cannot be cancelled. Its interface still
-        belongs to startup until adoption clears the ownership field.
-        """
-        pending.cancel()
-        await asyncio.gather(pending, return_exceptions=True)
+    async def _initial_connect(self) -> Any:
+        # A previous stop may have outlived its budget. Apply the ordinary
+        # startup observation window while holding, but charge the watchdog
+        # only for construction, never the previous session's cleanup.
+        await self._await_retirement_barrier()
+        return await self._create_client_timed()
+
+    async def _create_client_timed(self) -> Any:
+        """Bound one construction, including a startup adopted by recovery."""
+        loop = asyncio.get_running_loop()
+        budget = self._config.effective_connect_attempt_timeout_seconds()
+        started = loop.time()
+        watchdog = asyncio.timeout_at(started + budget)
+        try:
+            async with watchdog:
+                return await self._create_client_offloop()
+        except TimeoutError as exc:
+            if not watchdog.expired():
+                raise
+            raise _ConnectAttemptTimeout(
+                f"{self._config.connection_type} construction watchdog expired "
+                f"after {budget}s"
+            ) from exc
+        finally:
+            task = asyncio.current_task()
+            if task is not None and not task.cancelling():
+                self._last_connect_attempt_duration_ms = (loop.time() - started) * 1000
+
+    def _duration_label(self) -> str:
+        duration = self._last_connect_attempt_duration_ms
+        return "unavailable" if duration is None else f"{duration:.0f}"
+
+    def _cancel_startup_attempt(self, pending: asyncio.Task[Any]) -> None:
+        """Claim a retained task exactly once, including across stop/cancel races."""
         if self._startup_connect_task is not pending:
             return
         self._startup_connect_task = None
-        if pending.cancelled():
+        if not pending.done():
+            pending.cancel()
             return
-        try:
+        if not pending.cancelled() and pending.exception() is None:
             client = pending.result()
-        except Exception:
+            if client is not None:
+                self._lifecycle.dispose(client, "unadopted startup client")
+
+    def _warn_unresolved_retirement(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if (
+            not force
+            and now - self._retirement_warned_at < _RETIREMENT_WARNING_THROTTLE_SECONDS
+        ):
             return
-        if client is self._client:
-            return
-        close_fn = getattr(client, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                self._logger.warning(
-                    "MeshtasticSession %s failed to close unadopted startup client",
-                    self._adapter_id,
-                    exc_info=True,
-                )
+        self._retirement_warned_at = now
+        self._logger.warning(
+            "MeshtasticSession %s: native retirement unresolved; no further "
+            "connection can start until the SDK call returns. Process exit "
+            "may also be delayed.",
+            self._adapter_id,
+        )
+
+    def _rollback_installed_client(self) -> None:
+        client = self._invalidate_client()
+        self._unsubscribe_callbacks()
+        if client is not None:
+            self._lifecycle.dispose(client, "failed activation")
 
     async def _create_client_offloop(self) -> Any:
-        """Create the SDK client in a worker thread, off the event loop.
+        """Run the blocking SDK constructor without occupying the event loop."""
+        return await self._lifecycle.construct(self._create_client)
 
-        The constructor is a blocking SDK call (TCP/serial/BLE connect);
-        running it on the loop would stall queue processing, health checks,
-        and shutdown for its whole duration — once per lifetime retry.
-
-        If this await is cancelled while a constructor is still running, the
-        worker keeps going to completion and any client it produced is
-        disposed here instead of being adopted by a session that already
-        tore down.
-        """
-        created: dict[str, Any] = {}
-        ownership = threading.Lock()
-        abandoned = threading.Event()
-        native_done = threading.Event()
-
-        def dispose(client: Any) -> None:
-            """Release a native result without depending on an asyncio task."""
-            close_fn = getattr(client, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    self._logger.warning(
-                        "MeshtasticSession %s failed disposing cancelled connection",
-                        self._adapter_id,
-                        exc_info=True,
-                    )
-
-        def _build() -> Any:
-            try:
-                create = self._create_client
-                try:
-                    parameter = inspect.signature(create).parameters.get("cancel_event")
-                except (TypeError, ValueError):
-                    parameter = None
-                if parameter is not None and parameter.kind in (
-                    inspect.Parameter.KEYWORD_ONLY,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                ):
-                    client = create(cancel_event=abandoned)
-                else:
-                    # Private overrides and injected factories may keep the
-                    # legacy signature. Late-result retirement still owns them.
-                    client = create()
-                with ownership:
-                    if not abandoned.is_set():
-                        created["client"] = client
-                        return client
-                # The executor wrapper may already have been cancelled.
-                # Disposal must live in the native thread too.
-                dispose(client)
-                return None
-            finally:
-                native_done.set()
-
-        worker = asyncio.ensure_future(asyncio.to_thread(_build))
-        try:
-            # Cancellation must not reach the native worker. Explicit ownership
-            # also avoids shield() reporting handled late failures on 3.14.
-            await asyncio.wait((worker,))
-            return worker.result()
-        except asyncio.CancelledError:
-            # Atomic with publication in _build: a late client cannot escape
-            # both the thread disposer and the wrapper completion callback.
-            with ownership:
-                abandoned.set()
-            if not native_done.is_set():
-                self._logger.warning(
-                    "MeshtasticSession %s native connection setup is still running; "
-                    "process exit may wait for its SDK timeout. Any late client "
-                    "will be closed without reactivating the session.",
-                    self._adapter_id,
-                )
-
-            def _dispose_late(task: asyncio.Future[Any]) -> None:
-                """Retire a published result even if loop shutdown cancels its wrapper."""
-                try:
-                    task.result()
-                except (Exception, asyncio.CancelledError):
-                    pass
-                with ownership:
-                    client = created.pop("client", None)
-                if client is not None:
-                    dispose(client)
-
-            worker.add_done_callback(_dispose_late)
-            raise
+    def _jittered_backoff(self, base: float, cap: float, *, floor: float) -> float:
+        """Apply ±25% jitter, then clamp to *floor* and the applicable cap."""
+        jitter = base * _BACKOFF_JITTER_FRACTION
+        delay = base + random.uniform(-jitter, jitter)
+        return min(cap, max(floor, delay))
 
     def _reconnect_delay(self, attempt: int) -> float:
-        """Bound jitter between the configured initial delay and maximum backoff."""
+        """Use fast inner retries only for BLE; keep other transports' backoff."""
+        if self._config.connection_type != "ble":
+            return self._outer_rollover_delay(attempt)
+        cap = self._config.reconnect_backoff_max_seconds
+        if attempt <= 1:
+            initial = self._config.reconnect_backoff_initial_seconds
+            return self._jittered_backoff(initial, cap, floor=initial)
+        inner_cap = min(_INNER_RETRY_MAX_SECONDS, cap)
+        base = min(_INNER_RETRY_BASE_SECONDS * (2.0 ** min(attempt - 2, 5)), inner_cap)
+        return self._jittered_backoff(base, inner_cap, floor=0.0)
+
+    def _outer_rollover_delay(self, outer_index: int) -> float:
+        """Double the outer delay, capping before exponentiation and jitter."""
         initial = self._config.reconnect_backoff_initial_seconds
         cap = self._config.reconnect_backoff_max_seconds
-        if initial >= cap:
-            delay = cap
+        exponent = max(0, outer_index - 1)
+        # Avoid overflow even when cap / initial is not representable.
+        if exponent >= math.ceil(math.log2(cap) - math.log2(initial)):
+            base = cap
         else:
-            # Once the exponent would exceed the cap there is no value in
-            # computing an ever-larger integer/float power.
-            max_doublings = max(0, int(math.ceil(math.log2(cap / initial))))
-            exponent = min(max(0, attempt - 1), max_doublings)
-            delay = min(initial * (2.0**exponent), cap)
-        jitter = delay * _BACKOFF_JITTER_FRACTION
-        return min(cap, max(initial, delay + random.uniform(-jitter, jitter)))
+            base = math.ldexp(initial, exponent)
+        return self._jittered_backoff(base, cap, floor=initial)
+
+    async def _await_retirement_barrier(self) -> None:
+        """No attempt or counter advance until native retirement really settles."""
+        bound = self._config.effective_connect_attempt_timeout_seconds()
+        while not await self._lifecycle.wait(bound):
+            self._warn_unresolved_retirement()
+        if self._stop_requested:
+            raise asyncio.CancelledError
 
     async def _reconnect_loop(self, pending: asyncio.Task[Any] | None = None) -> None:
         """Adopt an in-flight startup attempt, then retry with capped backoff.
@@ -2048,9 +2149,23 @@ class MeshtasticSession:
         A startup deadline does not cancel or duplicate native construction.
         Transport downtime leaves the started session degraded until recovery
         succeeds or shutdown cancels the owner and disposes any late client.
+
+        BLE follows MMRelay's two-stage pattern (see
+        :meth:`_reconnect_delay`): the first post-loss delay is the jittered
+        configured initial value, later retries run fast inner delays, and six
+        consecutive true construction-watchdog timeouts hand one delay to the
+        advancing outer stage.  mtjk's configuration-phase timeout surfaces as
+        ``MeshInterfaceError``, not ``TimeoutError``, so the classifier counts
+        only the session's own watchdog expiry; any non-timeout failure resets
+        the consecutive count, and success starts a fresh episode.
         """
         self._reconnecting = True
         self._reconnect_attempts = 0
+        outer_index = 1
+        rollover_pending = False
+        consecutive_timeouts = 0
+        cadence_attempt = 1
+        ble = self._config.connection_type == "ble"
         try:
             # Detach the failed client before the first backoff interval.
             # Otherwise ``connected`` can continue to reflect a stale SDK
@@ -2059,27 +2174,34 @@ class MeshtasticSession:
             old_client = self._invalidate_client()
             self._unsubscribe_callbacks()
             if old_client is not None:
-                try:
-                    close_fn = getattr(old_client, "close", None)
-                    if close_fn is not None:
-                        close_fn()
-                except Exception:
-                    self._logger.debug(
-                        "MeshtasticSession %s failed to close disconnected client",
-                        self._adapter_id,
-                        exc_info=True,
-                    )
+                # Teardown overlaps the following backoff; the retirement
+                # barrier below fences the next constructor on this worker.
+                self._lifecycle.dispose(old_client, "disconnected client")
 
             while not self._stop_requested:
                 if pending is None:
-                    self._reconnect_attempts += 1
-                    self._reconnect_total_attempts += 1
-                    actual_delay = self._reconnect_delay(self._reconnect_attempts)
+                    pending = self._startup_connect_task
+                next_attempt = self._reconnect_attempts + 1
+                adopting = pending is not None
+                if pending is None:
+                    if rollover_pending:
+                        actual_delay = self._outer_rollover_delay(outer_index)
+                        stage = "outer-rollover"
+                        rollover_pending = False
+                        cadence_attempt = 2
+                    else:
+                        actual_delay = self._reconnect_delay(cadence_attempt)
+                        cadence_attempt += 1
+                        stage = "initial-backoff"
+                        if next_attempt > 1:
+                            stage = "fast-retry" if ble else "backoff"
                     self._logger.warning(
-                        "MeshtasticSession %s reconnect attempt %d in %.1fs",
+                        "MeshtasticSession %s reconnect attempt %d in %.1fs "
+                        "(stage=%s)",
                         self._adapter_id,
-                        self._reconnect_attempts,
+                        next_attempt,
                         actual_delay,
+                        stage,
                     )
                     try:
                         await asyncio.sleep(actual_delay)
@@ -2089,16 +2211,24 @@ class MeshtasticSession:
                         raise
                 if self._stop_requested:
                     return
+                if pending is None:
+                    await self._await_retirement_barrier()
+                    self._reconnect_attempts = next_attempt
+                    self._reconnect_total_attempts += 1
                 try:
                     if pending is not None:
+                        # No implicit cancellation propagation: the owner has
+                        # to claim even a completed but not yet adopted result.
+                        await asyncio.wait((pending,))
+                        if self._stop_requested:
+                            return
                         initial, pending = pending, None
-                        try:
-                            new_client = await initial
-                        finally:
-                            if self._startup_connect_task is initial:
-                                self._startup_connect_task = None
+                        if self._startup_connect_task is initial:
+                            self._startup_connect_task = None
+                        new_client = initial.result()
                     else:
-                        new_client = await self._create_client_offloop()
+                        # No child task/result handoff window on a fresh retry.
+                        new_client = await self._create_client_timed()
                     self._install_client(new_client)
                     with self._client_state_lock:
                         # Ownership passed to the fresh client. Release the
@@ -2117,23 +2247,28 @@ class MeshtasticSession:
                             )
                         if self._reconnect_task is asyncio.current_task():
                             self._reconnect_task = None
+                        self._last_error = None
                     if self._reconnect_attempts:
                         self._logger.info(
                             "MeshtasticSession %s reconnected after %d "
-                            "consecutive attempts",
+                            "consecutive attempts (connect %s ms)",
                             self._adapter_id,
                             self._reconnect_attempts,
+                            self._duration_label(),
                         )
                     else:
                         self._logger.info(
-                            "MeshtasticSession %s initial connection became ready",
+                            "MeshtasticSession %s initial connection became ready "
+                            "(connect %s ms)",
                             self._adapter_id,
+                            self._duration_label(),
                         )
                     self._reconnect_attempts = 0
-                    self._last_error = None
                     self._notify_health_change()
                     return
                 except asyncio.CancelledError:
+                    if pending is not None:
+                        self._cancel_startup_attempt(pending)
                     if self._stop_requested:
                         return
                     raise
@@ -2147,27 +2282,29 @@ class MeshtasticSession:
                     failed_client = self._invalidate_client()
                     self._unsubscribe_callbacks()
                     if failed_client is not None:
-                        try:
-                            close_fn = getattr(failed_client, "close", None)
-                            if close_fn is not None:
-                                close_fn()
-                        except Exception:
-                            self._logger.debug(
-                                "MeshtasticSession %s failed to close client "
-                                "after a permanent error",
-                                self._adapter_id,
-                                exc_info=True,
-                            )
+                        self._lifecycle.dispose(failed_client, "permanent error")
                     self._last_error = str(exc)
                     self._logger.error(
-                        "MeshtasticSession %s stopped reconnecting: " "%s: %s",
+                        "MeshtasticSession %s stopped reconnecting after %s ms: %s: %s",
                         self._adapter_id,
+                        self._duration_label(),
                         type(exc).__name__,
                         exc,
                     )
                     self._notify_health_change()
                     return
                 except Exception as exc:
+                    if ble and not adopting and isinstance(exc, _ConnectAttemptTimeout):
+                        consecutive_timeouts += 1
+                        if (
+                            consecutive_timeouts
+                            >= _CONNECT_ATTEMPT_TIMEOUTS_PER_OUTER_ADVANCE
+                        ):
+                            rollover_pending = True
+                            outer_index += 1
+                            consecutive_timeouts = 0
+                    else:
+                        consecutive_timeouts = 0
                     # A replacement may have been activated before callback
                     # subscription or node refresh failed. Retire it now rather
                     # than holding a partial client open through the next
@@ -2180,26 +2317,25 @@ class MeshtasticSession:
                         # paths keep treating recovery as in progress.
                         self._reconnecting = True
                     if failed_client is not None:
-                        try:
-                            close_fn = getattr(failed_client, "close", None)
-                            if close_fn is not None:
-                                close_fn()
-                        except Exception:
-                            self._logger.debug(
-                                "MeshtasticSession %s failed to close partial "
-                                "reconnect client",
-                                self._adapter_id,
-                                exc_info=True,
-                            )
+                        self._lifecycle.dispose(failed_client, "partial reconnect")
                     self._last_error = f"Reconnect failed: {exc}"
+                    label = (
+                        "retained startup"
+                        if adopting
+                        else f"reconnect attempt {self._reconnect_attempts}"
+                    )
                     self._logger.warning(
-                        "MeshtasticSession %s reconnect attempt %d failed: %s",
+                        "MeshtasticSession %s %s failed after %s ms: %s",
                         self._adapter_id,
-                        self._reconnect_attempts,
+                        label,
+                        self._duration_label(),
                         exc,
                     )
         except asyncio.CancelledError:
             if not self._stop_requested:
                 raise
         finally:
-            self._reconnecting = False
+            # A superseded loop must not clear a successor's recovery state.
+            with self._client_state_lock:
+                if self._reconnect_task in (None, asyncio.current_task()):
+                    self._reconnecting = False

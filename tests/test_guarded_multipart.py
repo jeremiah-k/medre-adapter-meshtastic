@@ -535,7 +535,11 @@ def test_max_text_parts_does_not_shift_existing_positional_configuration():
     from dataclasses import fields
 
     original = config()
-    trailing_opt_ins = ("max_text_parts", "max_pending_ingress_callbacks")
+    trailing_opt_ins = (
+        "max_text_parts",
+        "max_pending_ingress_callbacks",
+        "connect_attempt_timeout_seconds",
+    )
     old_arguments = [
         getattr(original, field.name)
         for field in fields(original)
@@ -544,8 +548,16 @@ def test_max_text_parts_does_not_shift_existing_positional_configuration():
     restored = MeshtasticConfig(*old_arguments)
     assert restored.max_text_parts == 1
     assert restored.max_pending_ingress_callbacks == 100
+    assert restored.connect_attempt_timeout_seconds is None
     assert restored.max_text_bytes == original.max_text_bytes
     assert restored.detection_sensor_relay == original.detection_sensor_relay
+
+    # Callers that already opted into multipart and ingress limits retain
+    # those positional slots when the construction watchdog is omitted.
+    prior = MeshtasticConfig(*old_arguments, 3, 42)
+    assert prior.max_text_parts == 3
+    assert prior.max_pending_ingress_callbacks == 42
+    assert prior.connect_attempt_timeout_seconds is None
 
 
 async def test_slow_native_grant_does_not_consume_the_next_send_spacing(monkeypatch):

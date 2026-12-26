@@ -23,6 +23,13 @@ from medre.config.adapters.meshtastic_errors import MeshtasticConfigError
 
 __all__ = ["MeshtasticConfig", "websocket_ca_path_problem"]
 
+# Per-attempt construction watchdog. When the operator omits the explicit
+# setting, the watchdog is floored at 60 seconds or rises to the native sync
+# budget plus a margin, so a long ``sync_timeout_ms`` never yields a watchdog
+# that fires before the SDK phases it is meant to bound.
+_CONNECT_ATTEMPT_WATCHDOG_FLOOR_SECONDS: float = 60.0
+_CONNECT_ATTEMPT_WATCHDOG_SYNC_MARGIN_SECONDS: float = 20.0
+
 
 def websocket_ca_path_problem(ca_path: str) -> str | None:
     """Describe why *ca_path* cannot serve as a CA bundle, or return ``None``.
@@ -136,6 +143,16 @@ class MeshtasticConfig:
         same value bounds SDK connection/configuration phases. Expiry leaves
         the started adapter degraded while its owned attempt and lifetime
         recovery continue in the background.
+    connect_attempt_timeout_seconds:
+        Watchdog for one native construction attempt, including every
+        reconnect retry. The deadline is created once per attempt at its
+        actual launch and expires independently of the startup observation
+        window. Expiry signals cooperative cancellation; recovery waits for
+        native cleanup before the next attempt. Default: ``None`` selects
+        ``max(60, sync_timeout_ms / 1000 + 20)``. An explicit value must be a
+        finite number strictly greater than the sync budget in seconds;
+        booleans, NaN, infinities, and unrepresentable integers are rejected
+        by :meth:`validate`.
     relay_prefix:
         Template string prepended to messages relayed to the Meshtastic
         radio, regardless of the source transport.  Uses ``str.format``-style
@@ -284,6 +301,7 @@ class MeshtasticConfig:
     detection_sensor_relay: bool = False
     max_text_parts: int = 1
     max_pending_ingress_callbacks: int = 100
+    connect_attempt_timeout_seconds: float | None = None
 
     def validate(self) -> Self:
         """Validate the configuration and return *self* for chaining.
@@ -502,6 +520,30 @@ class MeshtasticConfig:
             )
         if type(self.sync_timeout_ms) is not int or self.sync_timeout_ms <= 0:
             raise MeshtasticConfigError("sync_timeout_ms must be a positive integer")
+        try:
+            sync_seconds = self.sync_timeout_ms / 1000
+        except OverflowError as exc:
+            raise MeshtasticConfigError("sync_timeout_ms must be finite") from exc
+        if self.connect_attempt_timeout_seconds is not None:
+            watchdog = self.connect_attempt_timeout_seconds
+            if isinstance(watchdog, bool) or not isinstance(watchdog, (int, float)):
+                raise MeshtasticConfigError(
+                    "connect_attempt_timeout_seconds must be an int or float, "
+                    f"got {type(watchdog).__name__}"
+                )
+            try:
+                finite = math.isfinite(watchdog)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise MeshtasticConfigError(
+                    "connect_attempt_timeout_seconds must be finite"
+                )
+            if watchdog <= sync_seconds:
+                raise MeshtasticConfigError(
+                    "connect_attempt_timeout_seconds must be greater than the "
+                    f"sync budget ({sync_seconds} seconds)"
+                )
         # --- relay_prefix ---
         if isinstance(self.relay_prefix, bool):
             raise MeshtasticConfigError("relay_prefix must be a str or None, got bool")
@@ -517,3 +559,18 @@ class MeshtasticConfig:
         except ValueError as exc:
             raise MeshtasticConfigError(str(exc)) from exc
         return self
+
+    def effective_connect_attempt_timeout_seconds(self) -> float:
+        """Return the per-attempt construction watchdog in seconds.
+
+        An omitted field selects ``max(60, sync_timeout_ms / 1000 + 20)``;
+        an explicit value was already validated as finite and greater than
+        the sync budget.
+        """
+        configured = self.connect_attempt_timeout_seconds
+        if configured is not None:
+            return float(configured)
+        return max(
+            _CONNECT_ATTEMPT_WATCHDOG_FLOOR_SECONDS,
+            self.sync_timeout_ms / 1000 + _CONNECT_ATTEMPT_WATCHDOG_SYNC_MARGIN_SECONDS,
+        )

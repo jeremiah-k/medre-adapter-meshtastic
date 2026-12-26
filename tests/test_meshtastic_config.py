@@ -889,3 +889,44 @@ def test_startup_window_rejects_unrepresentable_integer(field: str, value: int) 
     config = MeshtasticConfig(adapter_id="mesh-1", **{field: value})
     with pytest.raises(MeshtasticConfigError, match=f"{field} must be finite"):
         config.validate()
+
+
+@pytest.mark.parametrize("watchdog", [None, 60.0])
+def test_sync_timeout_must_fit_a_watchdog_deadline(watchdog) -> None:
+    config = MeshtasticConfig(
+        adapter_id="mesh-1",
+        sync_timeout_ms=10**400,
+        connect_attempt_timeout_seconds=watchdog,
+    )
+    with pytest.raises(MeshtasticConfigError, match="sync_timeout_ms"):
+        config.validate()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, False, "60", 29.9, float("nan"), float("inf"), 10**400, 0, -1, 30],
+)
+def test_connect_attempt_timeout_rejects_invalid(value: object) -> None:
+    """Explicit watchdog values must be finite numbers greater than the sync budget."""
+    config = MeshtasticConfig(
+        adapter_id="mesh-1", connect_attempt_timeout_seconds=value
+    )
+    with pytest.raises(MeshtasticConfigError, match="connect_attempt_timeout_seconds"):
+        config.validate()
+
+
+def test_connect_attempt_timeout_default_is_valid() -> None:
+    """Omitting the field selects the 60s floor or sync+20, whichever is larger."""
+    config = MeshtasticConfig(adapter_id="mesh-1").validate()
+    assert config.connect_attempt_timeout_seconds is None
+    assert config.effective_connect_attempt_timeout_seconds() == 60.0
+
+    long_sync = MeshtasticConfig(adapter_id="mesh-1", sync_timeout_ms=90_000).validate()
+    assert long_sync.effective_connect_attempt_timeout_seconds() == 110.0
+
+
+def test_connect_attempt_timeout_explicit_value_is_kept() -> None:
+    config = MeshtasticConfig(
+        adapter_id="mesh-1", connect_attempt_timeout_seconds=90.0
+    ).validate()
+    assert config.effective_connect_attempt_timeout_seconds() == 90.0

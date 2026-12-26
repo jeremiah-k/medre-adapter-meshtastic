@@ -88,6 +88,7 @@ _logger = logging.getLogger(__name__)
 
 # Default maximum queue size.  When full, enqueue raises MeshtasticSendError.
 _DEFAULT_MAX_QUEUE_SIZE: int = 1024
+_ANY_OWNER: object = object()
 
 
 @dataclass(frozen=True)
@@ -241,6 +242,7 @@ class MeshtasticOutboundQueue:
         self._total_exhausted: int = 0
         self._total_permanent_failed: int = 0
         self._last_cancelled_item: dict[str, Any] | None = None
+        self._last_cancelled_owner: object | None = None
 
     @property
     def delay_between_messages(self) -> float:
@@ -273,6 +275,7 @@ class MeshtasticOutboundQueue:
         attempt_number: int | None = None,
         attempt_provenance: DeliveryAttemptProvenance | None = None,
         guarded_send: GuardedQueuedSend | None = None,
+        drain_owner: object | None = None,
     ) -> None:
         """Enqueue a payload for delivery.
 
@@ -317,6 +320,10 @@ class MeshtasticOutboundQueue:
         guarded_send:
             Optional runtime-only waiter for a planned packet. Core retains its
             current claim until native handoff; this object is never wire data.
+        drain_owner:
+            Optional adapter drain-run identity recorded on the item so a
+            late cleanup from an earlier run cannot remove items admitted by
+            the current run.
 
         Raises
         ------
@@ -381,6 +388,8 @@ class MeshtasticOutboundQueue:
         }
         if guarded_send is not None:
             item["guarded_send"] = guarded_send
+        if drain_owner is not None:
+            item["_drain_owner"] = drain_owner
         self._queue.append(item)
         self._total_enqueued += 1
         self._peak_depth = max(self._peak_depth, len(self._queue))
@@ -414,11 +423,13 @@ class MeshtasticOutboundQueue:
     async def process_one(
         self,
         send_fn: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+        *,
+        owner: object | None = None,
     ) -> QueueDeliveryResult | QueueTerminalResult | None:
         """Serialize dequeue, pacing and native handoff across all queue consumers."""
         async with self._process_lock:
             try:
-                return await self._process_one_owned(send_fn)
+                return await self._process_one_owned(send_fn, owner=owner)
             except (asyncio.CancelledError, Exception):
                 item = self._last_cancelled_item
                 if item is not None and isinstance(
@@ -432,6 +443,8 @@ class MeshtasticOutboundQueue:
     async def _process_one_owned(
         self,
         send_fn: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+        *,
+        owner: object | None = None,
     ) -> QueueDeliveryResult | QueueTerminalResult | None:
         """Process one queued item.
 
@@ -493,6 +506,7 @@ class MeshtasticOutboundQueue:
         # immediately so that cancellation during the pacing sleep
         # does not silently lose the item.  Cleared on successful send.
         self._last_cancelled_item = item
+        self._last_cancelled_owner = owner
 
         # Apply pacing delay based on time since last send attempt.
         # Pacing is per queued transport invocation, not per-dequeue: the
@@ -522,7 +536,7 @@ class MeshtasticOutboundQueue:
                 # Permanent failure: no retry.
                 self._total_failed += 1
                 self._total_permanent_failed += 1
-                self._last_cancelled_item = None
+                self._clear_cancelled_item()
                 _logger.warning(
                     "MeshtasticOutboundQueue: permanent send failure for "
                     "event_id=%s; dropping item (attempt %d/%d): %s",
@@ -537,7 +551,7 @@ class MeshtasticOutboundQueue:
                     error=str(exc),
                 )
             # Transient: front-requeue if attempts remain.
-            self._last_cancelled_item = None
+            self._clear_cancelled_item()
             terminal = self._handle_transient_failure(item, error=str(exc))
             return terminal
         except Exception as exc:
@@ -554,7 +568,7 @@ class MeshtasticOutboundQueue:
                 self._max_attempts,
                 exc_info=True,
             )
-            self._last_cancelled_item = None
+            self._clear_cancelled_item()
             terminal = self._handle_transient_failure(item, error=str(exc))
             return terminal
         finally:
@@ -589,12 +603,17 @@ class MeshtasticOutboundQueue:
         except Exception:
             if isinstance((guarded := item.get("guarded_send")), GuardedQueuedSend):
                 guarded.fail("native handoff result normalization failed")
-            self._last_cancelled_item = None
+            self._clear_cancelled_item()
             raise
 
         self._total_sent += 1
-        self._last_cancelled_item = None
+        self._clear_cancelled_item()
         return QueueDeliveryResult(item=item, handoff=handoff)
+
+    def _clear_cancelled_item(self) -> None:
+        """Clear the tracked in-flight cancellation item and its owner."""
+        self._last_cancelled_item = None
+        self._last_cancelled_owner = None
 
     def _handle_transient_failure(
         self, item: dict[str, Any], *, error: str | None = None
@@ -650,13 +669,22 @@ class MeshtasticOutboundQueue:
             )
             return QueueTerminalResult(item=item, outcome="exhausted", error=error)
 
-    def pop_cancelled_item(self) -> dict[str, Any] | None:
+    def pop_cancelled_item(
+        self, *, owner: object = _ANY_OWNER
+    ) -> dict[str, Any] | None:
         """Return and clear the last in-flight item lost to CancelledError.
 
         When :meth:`process_one` catches ``asyncio.CancelledError`` during
         a send attempt, the dequeued item is stored internally so the
         caller can retrieve it after catching the re-raised error.
         This method returns that item (if any) and clears the reference.
+
+        Parameters
+        ----------
+        owner:
+            Optional owning drain-run identity. When supplied, only an item
+            processed by that owner is returned; another run's in-flight
+            state is left untouched.
 
         Returns
         -------
@@ -665,22 +693,44 @@ class MeshtasticOutboundQueue:
             cancelled item is pending.
         """
         item = self._last_cancelled_item
-        self._last_cancelled_item = None
+        if item is None:
+            return None
+        if owner is not _ANY_OWNER and self._last_cancelled_owner != owner:
+            return None
+        self._clear_cancelled_item()
         return item
 
-    def drain_all(self) -> list[dict[str, Any]]:
-        """Remove and return all remaining items from the queue.
+    def drain_all(self, *, owner: object = _ANY_OWNER) -> list[dict[str, Any]]:
+        """Remove and return remaining items from the queue.
 
         Used during adapter shutdown to retrieve items that were never
         sent so they can be reported as abandoned.
 
+        Parameters
+        ----------
+        owner:
+            Optional owning drain-run identity. When supplied, only items
+            enqueued by that run are removed; other runs' items stay queued.
+
         Returns
         -------
         list[dict]
-            All items that were in the queue, in FIFO order.
+            The removed items, in FIFO order.
         """
-        items = list(self._queue)
+        if owner is _ANY_OWNER:
+            items = list(self._queue)
+            self._queue.clear()
+            self._refresh_pressure_state()
+            return items
+        retained: deque[dict[str, Any]] = deque()
+        items = []
+        for item in self._queue:
+            if item.get("_drain_owner") == owner:
+                items.append(item)
+            else:
+                retained.append(item)
         self._queue.clear()
+        self._queue.extend(retained)
         self._refresh_pressure_state()
         return items
 
