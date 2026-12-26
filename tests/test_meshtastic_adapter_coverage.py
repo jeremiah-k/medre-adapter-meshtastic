@@ -38,7 +38,8 @@ class TestStopSessionDelegation:
         adapter._session = mock_session
 
         await adapter.stop(timeout=5.0)
-        mock_session.stop.assert_awaited_once_with(timeout=5.0)
+        mock_session.stop.assert_awaited_once()
+        assert 0 < mock_session.stop.await_args.kwargs["timeout"] <= 5.0
         assert adapter._session is None
 
     async def test_stop_session_none_no_error(self) -> None:

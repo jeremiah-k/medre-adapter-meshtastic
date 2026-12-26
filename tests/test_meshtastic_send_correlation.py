@@ -308,6 +308,8 @@ class TestCorrelationFailures:
 class _FakeCorrelationSession:
     """Minimal session double exposing generation and a send boundary."""
 
+    retirement = None
+
     def __init__(self, packet_id: int = 4242, generation: int = 1) -> None:
         self.connection_generation = generation
         self.connected = True
